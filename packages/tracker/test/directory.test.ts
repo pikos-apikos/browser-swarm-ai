@@ -84,6 +84,16 @@ describe("@browser-swarm-ai/tracker Mode A directory & TTL expiry", () => {
 
     worker.ws.send(
       JSON.stringify({
+        type: "announce",
+        roomId: "model:dir-test",
+        roles: ["chunk-seeder", "full-worker"],
+        hasChunks: [0],
+      }),
+    );
+    await worker.nextMessage(); // peers
+
+    worker.ws.send(
+      JSON.stringify({
         type: "directory_publish",
         roomId: "model:dir-test",
         roles: ["chunk-seeder", "full-worker"],
@@ -156,6 +166,16 @@ describe("@browser-swarm-ai/tracker Mode A directory & TTL expiry", () => {
 
     worker.ws.send(
       JSON.stringify({
+        type: "announce",
+        roomId: "model:withdraw-test",
+        roles: ["full-worker"],
+        hasChunks: [],
+      }),
+    );
+    await worker.nextMessage(); // peers
+
+    worker.ws.send(
+      JSON.stringify({
         type: "directory_publish",
         roomId: "model:withdraw-test",
         roles: ["full-worker"],
@@ -185,6 +205,16 @@ describe("@browser-swarm-ai/tracker Mode A directory & TTL expiry", () => {
     // Re-publish then disconnect
     worker.ws.send(
       JSON.stringify({
+        type: "announce",
+        roomId: "model:withdraw-test",
+        roles: ["full-worker"],
+        hasChunks: [],
+      }),
+    );
+    await worker.nextMessage(); // peers
+
+    worker.ws.send(
+      JSON.stringify({
         type: "directory_publish",
         roomId: "model:withdraw-test",
         roles: ["full-worker"],
@@ -209,7 +239,43 @@ describe("@browser-swarm-ai/tracker Mode A directory & TTL expiry", () => {
     client.ws.close();
   });
 
-  it("fails closed on role-mode mismatch, raw fingerprint keys, and prototype pollution in directory_publish", () => {
+  it("rejects directory_publish before room announce with NOT_IN_ROOM", async () => {
+    server = createTrackerServer({ host: "127.0.0.1", port: 0 });
+    const { url } = await server.start();
+
+    const peer = await createTestClient(url);
+    const caps = detectBucketedCapabilities({
+      hasWasm: true,
+      acceptInference: true,
+    });
+
+    peer.ws.send(
+      JSON.stringify({
+        type: "directory_publish",
+        roomId: "model:unjoined-room",
+        roles: ["full-worker"],
+        capabilities: caps,
+        models: [
+          {
+            modelId: "model:unjoined-room",
+            version: "1.0.0",
+            modelDigest: "d".repeat(64),
+            modes: ["mode-a"],
+          },
+        ],
+      }),
+    );
+
+    const errMsg = await peer.nextMessage();
+    expect(errMsg.type).toBe("error");
+    if (errMsg.type === "error") {
+      expect(errMsg.code).toBe("NOT_IN_ROOM");
+    }
+    expect(server.getStats().directoryEntries).toBe(0);
+    peer.ws.close();
+  });
+
+  it("fails closed on role-mode mismatch, policy/storage mismatch, raw fingerprint keys, and prototype pollution in directory_publish", () => {
     const caps = detectBucketedCapabilities({ acceptInference: false });
 
     const roleMismatch = parseClientMessage(
@@ -229,6 +295,45 @@ describe("@browser-swarm-ai/tracker Mode A directory & TTL expiry", () => {
       }),
     );
     expect(roleMismatch.ok).toBe(false);
+
+    const policyMismatch = parseClientMessage(
+      JSON.stringify({
+        type: "directory_publish",
+        roomId: "model:bad",
+        roles: ["full-worker"],
+        capabilities: caps, // acceptInference is false
+        models: [
+          {
+            modelId: "model:bad",
+            version: "1.0.0",
+            modelDigest: "c".repeat(64),
+            modes: ["mode-a"],
+          },
+        ],
+      }),
+    );
+    expect(policyMismatch.ok).toBe(false);
+
+    const storageMismatch = parseClientMessage(
+      JSON.stringify({
+        type: "directory_publish",
+        roomId: "model:bad",
+        roles: ["chunk-seeder"],
+        capabilities: detectBucketedCapabilities({
+          acceptSeeding: true,
+          storageQuotaBytes: 100 * 1024 * 1024, // lt-512mb
+        }),
+        models: [
+          {
+            modelId: "model:bad",
+            version: "1.0.0",
+            modelDigest: "c".repeat(64),
+            modes: ["mode-d"],
+          },
+        ],
+      }),
+    );
+    expect(storageMismatch.ok).toBe(false);
 
     const fingerprintLeak = parseClientMessage(
       JSON.stringify({

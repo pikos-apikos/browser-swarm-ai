@@ -2,6 +2,7 @@ import {
   createBrowserCapabilityProbe,
   createVisibilityRoleController,
   probeCapabilities,
+  type DetectedCapabilityProfile,
   type VisibilityRoleController,
 } from "@browser-swarm-ai/capability";
 import {
@@ -12,6 +13,7 @@ import {
 import {
   createBrowserRuntime,
   type BrowserRuntime,
+  type LoadedModelHandle,
 } from "@browser-swarm-ai/runtime-browser";
 import {
   artifactStorageId,
@@ -22,6 +24,7 @@ import {
   WebRtcSwarmClient,
   assembleVerifiedArtifact,
   type DirectoryEntry,
+  type DirectoryMode,
 } from "@browser-swarm-ai/transport";
 import {
   DEMO_CHUNK_COUNT,
@@ -59,6 +62,19 @@ function resolveSafeFallbackBase(rawFallback: string | null): string {
   return defaultBase;
 }
 
+function deriveDirectoryModes(
+  profile: DetectedCapabilityProfile,
+): readonly DirectoryMode[] {
+  const modes: DirectoryMode[] = [];
+  if (profile.roles.includes("full-worker")) {
+    modes.push("mode-a", "mode-e");
+  }
+  if (profile.roles.includes("chunk-seeder")) {
+    modes.push("mode-d");
+  }
+  return modes;
+}
+
 const params = new URLSearchParams(window.location.search);
 const defaultTrackerUrl =
   params.get("tracker") ??
@@ -77,12 +93,14 @@ const trackerInput = byId<HTMLInputElement>("tracker-url");
 const roomInput = byId<HTMLInputElement>("room-id");
 const promptInput = byId<HTMLInputElement>("prompt-input");
 const corruptToggle = byId<HTMLInputElement>("corrupt-toggle");
+const corruptInferToggle = byId<HTMLInputElement>("corrupt-infer-toggle");
 const fallbackToggle = byId<HTMLInputElement>("fallback-toggle");
 
 const btnSeed = byId<HTMLButtonElement>("btn-seed");
 const btnDownload = byId<HTMLButtonElement>("btn-download");
 const btnInfer = byId<HTMLButtonElement>("btn-infer");
 const btnStartWorker = byId<HTMLButtonElement>("btn-start-worker");
+const btnToggleHidden = byId<HTMLButtonElement>("btn-toggle-hidden");
 const btnQueryDirectory = byId<HTMLButtonElement>("btn-query-directory");
 const btnRemoteInfer = byId<HTMLButtonElement>("btn-remote-infer");
 
@@ -110,8 +128,10 @@ let store: ChunkStore | null = null;
 let manifest: ArtifactManifestV1 | null = null;
 let client: WebRtcSwarmClient | null = null;
 let runtime: BrowserRuntime | null = null;
+let loadedModelHandle: LoadedModelHandle | null = null;
 let visibilityController: VisibilityRoleController | null = null;
 let heartbeatInterval: ReturnType<typeof setInterval> | null = null;
+let workerStarted = false;
 let discoveredEntries: readonly DirectoryEntry[] = [];
 let assembledBytes: Uint8Array | null = null;
 const chunkCells: HTMLElement[] = [];
@@ -156,6 +176,39 @@ function markChunk(
   cell.textContent = `#${index} ${label}`;
 }
 
+function syncWorkerDirectory(profile: DetectedCapabilityProfile): void {
+  if (!workerStarted || !client || !manifest || !loadedModelHandle) {
+    return;
+  }
+  if (!profile.activeTabEligible || !profile.roles.includes("full-worker")) {
+    client.withdrawDirectory();
+    setStatus("worker-demoted");
+    appendLog("Tab hidden: withdrew Mode E worker advertisement.");
+    return;
+  }
+  const modes = deriveDirectoryModes(profile);
+  if (modes.length === 0) {
+    client.withdrawDirectory();
+    return;
+  }
+  client.publishDirectory({
+    capabilities: profile.capabilities,
+    roles: profile.roles,
+    models: [
+      {
+        modelId: manifest.modelId,
+        version: manifest.version,
+        modelDigest: loadedModelHandle.modelDigest,
+        modes,
+      },
+    ],
+  });
+  setStatus("worker-ready");
+  appendLog(
+    `Published directory entry for ${manifest.modelId} (roles=${profile.roles.join(",")}, modes=${modes.join(",")}).`,
+  );
+}
+
 async function init(): Promise<void> {
   const probeAdapter = createBrowserCapabilityProbe();
   const detected = await probeCapabilities(
@@ -173,10 +226,7 @@ async function init(): Promise<void> {
     onProfileChange: (next) => {
       rolesEl.textContent = next.roles.join(", ");
       tabVisibilityEl.textContent = next.tabVisibility;
-      if (!next.activeTabEligible && client) {
-        client.withdrawDirectory();
-        appendLog("Tab hidden: withdrew Mode E worker advertisement.");
-      }
+      syncWorkerDirectory(next);
     },
   });
 
@@ -186,6 +236,7 @@ async function init(): Promise<void> {
 
   runtime = createBrowserRuntime({
     hasWebGpu: detected.capabilities.runtime.webgpu,
+    hasWasm: detected.capabilities.runtime.wasm,
   });
   runtimeBackendEl.textContent = runtime.backend;
 
@@ -267,23 +318,26 @@ btnStartWorker.addEventListener("click", () => {
     }
     await refreshCacheStats();
 
-    const loaded = await runtime.loadFromChunkStore(manifest, store);
+    loadedModelHandle = await runtime.loadFromChunkStore(manifest, store);
     appendLog(
-      `Loaded verified model ${loaded.modelId} (${loaded.modelDigest.slice(0, 12)}) into ${loaded.backend}.`,
+      `Loaded verified model ${loadedModelHandle.modelId} (${loadedModelHandle.modelDigest.slice(0, 12)}) into ${loadedModelHandle.backend}.`,
     );
 
-    const workerRoles = ["chunk-seeder", "full-worker"] as const;
+    const profile = visibilityController.getProfile();
     client = new WebRtcSwarmClient({
       trackerUrl: trackerInput.value.trim(),
       roomId: roomInput.value.trim(),
       manifest,
       store,
-      roles: workerRoles,
+      roles: profile.roles,
       isWorkerActive: () =>
-        visibilityController?.getProfile().activeTabEligible ?? true,
+        visibilityController?.getProfile().activeTabEligible ?? false,
       inferenceHandler: async (req) => {
-        if (!runtime) {
+        if (!runtime || !loadedModelHandle) {
           throw new Error("runtime unavailable");
+        }
+        if (req.modelId !== loadedModelHandle.modelId) {
+          throw new Error(`model ${req.modelId} is not loaded`);
         }
         const out = await runtime.infer({
           prompt: req.prompt,
@@ -306,32 +360,28 @@ btnStartWorker.addEventListener("click", () => {
         appendLog(`Peer ${pid} disconnected: ${reason}`),
     });
 
+    if (corruptInferToggle.checked) {
+      client.setInjectCorruptInferenceResponseOnce(true);
+      appendLog("Corrupt remote inference response injection armed.");
+    }
+
     const peerId = await client.connect();
     peerIdEl.textContent = peerId;
-
-    const profile = visibilityController.getProfile();
-    client.publishDirectory({
-      capabilities: profile.capabilities,
-      roles: workerRoles,
-      models: [
-        {
-          modelId: manifest.modelId,
-          version: manifest.version,
-          modelDigest: loaded.modelDigest,
-          modes: ["mode-a", "mode-d", "mode-e"],
-        },
-      ],
-    });
+    workerStarted = true;
+    syncWorkerDirectory(visibilityController.getProfile());
 
     heartbeatInterval = setInterval(() => {
-      client?.sendDirectoryHeartbeat();
+      if (visibilityController?.getProfile().activeTabEligible) {
+        client?.sendDirectoryHeartbeat();
+      }
     }, 10_000);
-
-    setStatus("worker-ready");
-    appendLog(
-      `Full Worker ${peerId} published Mode A/D/E entry for ${manifest.modelId}.`,
-    );
   })();
+});
+
+btnToggleHidden.addEventListener("click", () => {
+  if (!visibilityController) return;
+  const current = visibilityController.getProfile().tabVisibility;
+  visibilityController.setVisibility(current === "visible" ? "hidden" : "visible");
 });
 
 btnQueryDirectory.addEventListener("click", () => {
@@ -365,6 +415,7 @@ btnQueryDirectory.addEventListener("click", () => {
 btnRemoteInfer.addEventListener("click", () => {
   void (async () => {
     if (!client || !manifest) return;
+    rejectionAlertEl.textContent = "";
     setStatus("remote-inferring");
 
     const preferredPeerId = discoveredEntries[0]?.peerId;
@@ -372,34 +423,42 @@ btnRemoteInfer.addEventListener("click", () => {
       await client.waitForPeers(1, 5_000);
     }
 
-    const result = await client.requestRemoteInference({
-      ...(preferredPeerId ? { peerId: preferredPeerId } : {}),
-      modelId: manifest.modelId,
-      prompt: promptInput.value,
-      timeoutMs: 5_000,
-      localFallback: async (prompt) => {
-        const text = `[local-fallback] deterministic-local-reply prompt="${prompt.slice(0, 64)}"`;
-        const digest = await sha256Hex(new TextEncoder().encode(text));
-        return {
-          outputText: text,
-          responseSha256: digest,
-          backend: runtime?.backend ?? "wasm-fallback",
-        };
-      },
-    });
+    try {
+      const result = await client.requestRemoteInference({
+        ...(preferredPeerId ? { peerId: preferredPeerId } : {}),
+        modelId: manifest.modelId,
+        prompt: promptInput.value,
+        timeoutMs: 5_000,
+        localFallback: async (prompt) => {
+          const text = `[local-fallback] deterministic-local-reply prompt="${prompt.slice(0, 64)}"`;
+          const digest = await sha256Hex(new TextEncoder().encode(text));
+          return {
+            outputText: text,
+            responseSha256: digest,
+            backend: runtime?.backend ?? "wasm-fallback",
+          };
+        },
+      });
 
-    if (result.mode === "remote-worker") {
-      remoteInferenceOutputEl.textContent = `[mode-a-remote] verified=${result.verifiedIntegrity} worker=${result.workerPeerId} backend=${result.backend} output=${result.outputText}`;
-      setStatus("remote-verified");
-      appendLog(
-        `Mode A remote inference verified from ${result.workerPeerId} (${result.responseSha256.slice(0, 12)}).`,
-      );
-    } else {
-      remoteInferenceOutputEl.textContent = `[local-fallback] reason=${result.failoverReason} backend=${result.backend} output=${result.outputText}`;
-      setStatus("fallback-verified");
-      appendLog(
-        `Mode A failover triggered (${result.failoverReason}); completed via local fallback.`,
-      );
+      if (result.mode === "remote-worker") {
+        remoteInferenceOutputEl.textContent = `[mode-a-remote] verified=${result.verifiedIntegrity} worker=${result.workerPeerId} backend=${result.backend} output=${result.outputText}`;
+        setStatus("remote-verified");
+        appendLog(
+          `Mode A remote inference verified from ${result.workerPeerId} (${result.responseSha256.slice(0, 12)}).`,
+        );
+      } else {
+        remoteInferenceOutputEl.textContent = `[local-fallback] reason=${result.failoverReason} backend=${result.backend} output=${result.outputText}`;
+        setStatus("fallback-verified");
+        appendLog(
+          `Mode A failover triggered (${result.failoverReason}); completed via local fallback.`,
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      rejectionAlertEl.textContent = `REJECTED remote inference: ${msg}`;
+      remoteInferenceOutputEl.textContent = `[remote-rejected] ${msg}`;
+      setStatus("remote-rejected");
+      appendLog(`Remote inference rejected fail-closed: ${msg}`);
     }
   })();
 });

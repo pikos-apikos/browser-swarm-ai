@@ -38,12 +38,31 @@ async function buildTestArtifact(): Promise<{
 }
 
 describe("@browser-swarm-ai/runtime-browser", () => {
-  it("selects wasm-fallback when WebGPU is unavailable and webgpu when available", () => {
-    const fallbackRt = createBrowserRuntime({ hasWebGpu: false });
+  it("reports webgpu only when a real webGpuEngine is supplied, falls back to wasm-fallback otherwise, and fails when WASM is absent", () => {
+    const fallbackRt = createBrowserRuntime({ hasWebGpu: false, hasWasm: true });
     expect(fallbackRt.backend).toBe("wasm-fallback");
 
-    const webGpuRt = createBrowserRuntime({ hasWebGpu: true });
+    // Honest backend reporting: hasWebGpu=true without a real webGpuEngine still uses wasm-fallback
+    const honestFallbackRt = createBrowserRuntime({ hasWebGpu: true, hasWasm: true });
+    expect(honestFallbackRt.backend).toBe("wasm-fallback");
+
+    const customWebGpuEngine = {
+      kind: "webgpu" as const,
+      async loadWeights() {},
+      async runInference() {
+        return { outputText: "[webgpu] ok", topConcept: "ok", score: 1 };
+      },
+      dispose() {},
+    };
+    const webGpuRt = createBrowserRuntime({
+      hasWebGpu: true,
+      webGpuEngine: customWebGpuEngine,
+    });
     expect(webGpuRt.backend).toBe("webgpu");
+
+    expect(() =>
+      createBrowserRuntime({ hasWebGpu: false, hasWasm: false }),
+    ).toThrow(/no supported runtime backend/);
   });
 
   it("loads verified model bytes directly from ChunkStore with zero URL coupling and runs deterministic inference", async () => {
@@ -185,6 +204,45 @@ describe("@browser-swarm-ai/runtime-browser", () => {
       verifierReceiptDigest: receiptDigest,
     });
 
+    // Rejects when verifierReceiptDigest is present but no external verifier is provided (fail-closed)
+    const missingVerifier = await verifyAdapterBytes(
+      adapterManifest,
+      adapterBytes,
+      digest,
+    );
+    expect(missingVerifier.ok).toBe(false);
+    if (!missingVerifier.ok) {
+      expect(missingVerifier.code).toBe("RECEIPT_VERIFICATION_FAILED");
+    }
+
+    // Rejects when external receipt verifier throws
+    const throwingVerifier = await verifyAdapterBytes(
+      adapterManifest,
+      adapterBytes,
+      digest,
+      {
+        externalReceiptVerifier: async () => {
+          throw new Error("verifier offline");
+        },
+      },
+    );
+    expect(throwingVerifier.ok).toBe(false);
+    if (!throwingVerifier.ok) {
+      expect(throwingVerifier.code).toBe("RECEIPT_VERIFICATION_FAILED");
+    }
+
+    // Rejects unparsed manifest with out-of-bounds rank even when passed directly to verifyAdapterBytes
+    const badUnparsed = await verifyAdapterBytes(
+      { ...adapterManifest, rank: 999 },
+      adapterBytes,
+      digest,
+      { externalReceiptVerifier: async () => true },
+    );
+    expect(badUnparsed.ok).toBe(false);
+    if (!badUnparsed.ok) {
+      expect(badUnparsed.code).toBe("INVALID_RANK");
+    }
+
     // Rejects when external receipt verifier returns false
     const rejectedReceipt = await verifyAdapterBytes(
       adapterManifest,
@@ -220,5 +278,83 @@ describe("@browser-swarm-ai/runtime-browser", () => {
     const out = await runtime.infer({ prompt: "Test adapter inference" });
     expect(out.adapterId).toBe("lora-verified-v1");
     expect(out.outputText).toContain("adapter=lora-verified-v1");
+  });
+
+  it("validates infer() prompt/maxTokens fail-closed and guards dispose() races during loadFromChunkStore() and infer()", async () => {
+    const { manifest, chunks } = await buildTestArtifact();
+    const store = new MemoryChunkStore();
+    await store.putVerifiedChunk(manifest, 0, chunks[0]!);
+    await store.putVerifiedChunk(manifest, 1, chunks[1]!);
+
+    const runtime = createBrowserRuntime({ hasWebGpu: false });
+    await runtime.loadFromChunkStore(manifest, store);
+
+    await expect(
+      runtime.infer({ prompt: 123 as unknown as string }),
+    ).rejects.toThrow(/prompt must be a string/);
+    await expect(
+      runtime.infer({ prompt: "hi", maxTokens: Number.NaN }),
+    ).rejects.toThrow(/maxTokens/);
+    await expect(
+      runtime.infer({ prompt: "hi", maxTokens: 1.5 }),
+    ).rejects.toThrow(/maxTokens/);
+    await expect(
+      runtime.infer({ prompt: "hi", maxTokens: 0 }),
+    ).rejects.toThrow(/maxTokens/);
+    await expect(
+      runtime.infer({ prompt: "hi", maxTokens: 2048 }),
+    ).rejects.toThrow(/maxTokens/);
+
+    // dispose() during async infer() fails cleanly without resurrecting state
+    let resolveEngine!: () => void;
+    const slowEngine = {
+      kind: "wasm-fallback" as const,
+      async loadWeights() {},
+      async runInference() {
+        await new Promise<void>((r) => {
+          resolveEngine = r;
+        });
+        return { outputText: "late", topConcept: "late", score: 1 };
+      },
+      dispose() {},
+    };
+    const raceRt = createBrowserRuntime({
+      hasWebGpu: false,
+      fallbackEngine: slowEngine,
+    });
+    await raceRt.loadFromChunkStore(manifest, store);
+    const inferPromise = raceRt.infer({ prompt: "hello" });
+    await new Promise((r) => setTimeout(r, 10));
+    raceRt.dispose();
+    resolveEngine();
+    await expect(inferPromise).rejects.toThrow(/disposed during inference/);
+    expect(raceRt.getLoadedModel()).toBeNull();
+
+    // dispose() during loadFromChunkStore() never resurrects loadedModel
+    let resolveLoad!: () => void;
+    const slowLoadStore: ChunkStore = {
+      ...store,
+      backend: "memory",
+      putVerifiedChunk: store.putVerifiedChunk.bind(store),
+      hasChunk: store.hasChunk.bind(store),
+      deleteArtifact: store.deleteArtifact.bind(store),
+      getStats: store.getStats.bind(store),
+      checkQuota: store.checkQuota.bind(store),
+      async getChunk(artId, idx) {
+        if (idx === 1) {
+          await new Promise<void>((r) => {
+            resolveLoad = r;
+          });
+        }
+        return store.getChunk(artId, idx);
+      },
+    };
+    const loadRaceRt = createBrowserRuntime({ hasWebGpu: false });
+    const loadPromise = loadRaceRt.loadFromChunkStore(manifest, slowLoadStore);
+    await new Promise((r) => setTimeout(r, 10));
+    loadRaceRt.dispose();
+    resolveLoad();
+    await expect(loadPromise).rejects.toThrow(/disposed or reloaded/);
+    expect(loadRaceRt.getLoadedModel()).toBeNull();
   });
 });

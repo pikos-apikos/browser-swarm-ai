@@ -2,8 +2,12 @@ import {
   detectBucketedCapabilities,
   selectPeerRoles,
   type BucketedCapabilities,
+  type ConcurrencyTier,
+  type GpuBufferTier,
+  type MemoryTier,
   type PeerRole,
   type RawCapabilitySignals,
+  type StorageTier,
 } from "@browser-swarm-ai/protocol";
 
 export type TabVisibilityState = "visible" | "hidden";
@@ -46,9 +50,10 @@ export interface CapabilityPolicy {
   readonly acceptAdaptation?: boolean;
   readonly isNativeBridge?: boolean;
   /**
-   * When true, permits a visible tab with WASM and >= 4 GiB RAM tier to serve
-   * as an active `full-worker` even when WebGPU is unavailable (e.g., Firefox,
-   * Safari, or headless CI). Defaults to false (strict WebGPU + 8 GiB RAM tier).
+   * When true (default, matching `specs/capability-and-runtime.allium`),
+   * permits a visible tab with WASM and >= 4 GiB RAM tier to serve as an
+   * active `full-worker` even when WebGPU is unavailable (e.g., Firefox,
+   * Safari, or headless CI). Set false to require strict WebGPU + 8 GiB RAM.
    */
   readonly allowWasmFullWorker?: boolean;
 }
@@ -92,10 +97,45 @@ interface BrowserDocumentLike {
   removeEventListener?: (type: string, listener: () => void) => void;
 }
 
+const VALID_MEMORY_TIERS = new Set<MemoryTier>([
+  "lt-2gb",
+  "2gb-4gb",
+  "4gb-8gb",
+  "8gb-plus",
+  "unknown",
+]);
+
+const VALID_GPU_BUFFER_TIERS = new Set<GpuBufferTier>([
+  "none",
+  "lt-256mb",
+  "256mb-1gb",
+  "1gb-plus",
+]);
+
+const VALID_STORAGE_TIERS = new Set<StorageTier>([
+  "lt-512mb",
+  "512mb-2gb",
+  "2gb-8gb",
+  "8gb-plus",
+  "unknown",
+]);
+
+const VALID_CONCURRENCY_TIERS = new Set<ConcurrencyTier>([
+  "low",
+  "medium",
+  "high",
+  "unknown",
+]);
+
+function normalizeVisibilityState(raw: unknown): TabVisibilityState {
+  // Fail-closed: only exact "visible" is treated as visible ("prerender", "hidden", unknown -> "hidden")
+  return raw === "visible" ? "visible" : "hidden";
+}
+
 /**
  * Default browser probe adapter reading WebGPU limits (never adapter info),
  * WebNN, WASM, SharedArrayBuffer, coarse deviceMemory, storage estimate,
- * and active-tab visibilityState.
+ * and active-tab visibilityState (fail-closed).
  */
 export function createBrowserCapabilityProbe(): CapabilityProbeAdapter {
   const nav = (globalThis as { readonly navigator?: BrowserNavigatorLike }).navigator;
@@ -164,7 +204,7 @@ export function createBrowserCapabilityProbe(): CapabilityProbeAdapter {
       if (!doc || typeof doc.visibilityState !== "string") {
         return "visible";
       }
-      return doc.visibilityState === "hidden" ? "hidden" : "visible";
+      return normalizeVisibilityState(doc.visibilityState);
     },
 
     subscribeVisibilityChange(
@@ -178,7 +218,7 @@ export function createBrowserCapabilityProbe(): CapabilityProbeAdapter {
         return () => {};
       }
       const onChange = () => {
-        listener(doc.visibilityState === "hidden" ? "hidden" : "visible");
+        listener(normalizeVisibilityState(doc.visibilityState));
       };
       doc.addEventListener("visibilitychange", onChange);
       return () => {
@@ -197,27 +237,29 @@ const ACTIVE_TAB_COMPUTE_ROLES = new Set<PeerRole>([
 
 /**
  * Deterministic role assignment enforcing privacy-preserving bucketed tiers,
- * explicit consent policies, and the active-tab requirement for browser workers.
+ * explicit consent policies, and the active-tab requirement for workers.
  *
- * Hidden browser tabs MUST NOT serve as active `full-worker` (or other compute
- * worker roles) because browsers aggressively throttle background execution.
+ * Hidden tabs MUST NOT serve as active `full-worker` (or other compute worker
+ * roles), matching `specs/capability-and-runtime.allium` (`FullWorkerRequiresVisibleTabAndConsent`).
  */
 export function assignPeerRoles(
   capabilities: BucketedCapabilities,
   tabVisibility: TabVisibilityState,
   options: { readonly allowWasmFullWorker?: boolean } = {},
 ): readonly PeerRole[] {
-  const baseRoles = Array.from(selectPeerRoles(capabilities));
-  const activeTabEligible = tabVisibility === "visible" || capabilities.isNativeBridge;
+  const sanitized = sanitizeCapabilityAdvertisement(capabilities);
+  const baseRoles = Array.from(selectPeerRoles(sanitized));
+  const activeTabEligible = tabVisibility === "visible";
+  const allowWasmFullWorker = options.allowWasmFullWorker ?? true;
 
   if (
     activeTabEligible &&
-    options.allowWasmFullWorker &&
-    capabilities.policies.acceptInference &&
-    capabilities.runtime.wasm &&
-    (capabilities.memoryTier === "4gb-8gb" ||
-      capabilities.memoryTier === "8gb-plus" ||
-      capabilities.isNativeBridge) &&
+    allowWasmFullWorker &&
+    sanitized.policies.acceptInference &&
+    sanitized.runtime.wasm &&
+    (sanitized.memoryTier === "4gb-8gb" ||
+      sanitized.memoryTier === "8gb-plus" ||
+      sanitized.isNativeBridge) &&
     !baseRoles.includes("full-worker")
   ) {
     const clientOnlyIdx = baseRoles.indexOf("client-only");
@@ -243,29 +285,48 @@ export function assignPeerRoles(
 
 /**
  * Produces a strictly sanitized capability advertisement object containing only
- * coarse bucketed fields. Guarantees no raw hardware strings or exact bytes
- * can ever leak into signaling or directory advertisements.
+ * validated coarse bucketed enum fields. Guarantees no raw hardware strings,
+ * arbitrary enum values, or exact bytes can ever leak into advertisements.
  */
 export function sanitizeCapabilityAdvertisement(
   capabilities: BucketedCapabilities,
 ): BucketedCapabilities {
+  const webgpu = Boolean(capabilities?.runtime?.webgpu);
+  const memoryTier: MemoryTier = VALID_MEMORY_TIERS.has(capabilities?.memoryTier)
+    ? capabilities.memoryTier
+    : "unknown";
+  const gpuBufferTier: GpuBufferTier =
+    webgpu && VALID_GPU_BUFFER_TIERS.has(capabilities?.gpuBufferTier)
+      ? capabilities.gpuBufferTier
+      : "none";
+  const storageTier: StorageTier = VALID_STORAGE_TIERS.has(
+    capabilities?.storageTier,
+  )
+    ? capabilities.storageTier
+    : "unknown";
+  const concurrencyTier: ConcurrencyTier = VALID_CONCURRENCY_TIERS.has(
+    capabilities?.concurrencyTier,
+  )
+    ? capabilities.concurrencyTier
+    : "unknown";
+
   return Object.freeze({
     runtime: Object.freeze({
-      webgpu: Boolean(capabilities.runtime.webgpu),
-      webnn: Boolean(capabilities.runtime.webnn),
-      wasm: Boolean(capabilities.runtime.wasm),
-      sharedArrayBuffer: Boolean(capabilities.runtime.sharedArrayBuffer),
+      webgpu,
+      webnn: Boolean(capabilities?.runtime?.webnn),
+      wasm: Boolean(capabilities?.runtime?.wasm),
+      sharedArrayBuffer: Boolean(capabilities?.runtime?.sharedArrayBuffer),
     }),
-    memoryTier: capabilities.memoryTier,
-    gpuBufferTier: capabilities.gpuBufferTier,
-    storageTier: capabilities.storageTier,
-    concurrencyTier: capabilities.concurrencyTier,
-    isNativeBridge: Boolean(capabilities.isNativeBridge),
+    memoryTier,
+    gpuBufferTier,
+    storageTier,
+    concurrencyTier,
+    isNativeBridge: Boolean(capabilities?.isNativeBridge),
     policies: Object.freeze({
-      coordinatorEnabled: Boolean(capabilities.policies.coordinatorEnabled),
-      acceptSeeding: Boolean(capabilities.policies.acceptSeeding),
-      acceptInference: Boolean(capabilities.policies.acceptInference),
-      acceptAdaptation: Boolean(capabilities.policies.acceptAdaptation),
+      coordinatorEnabled: Boolean(capabilities?.policies?.coordinatorEnabled),
+      acceptSeeding: Boolean(capabilities?.policies?.acceptSeeding),
+      acceptInference: Boolean(capabilities?.policies?.acceptInference),
+      acceptAdaptation: Boolean(capabilities?.policies?.acceptAdaptation),
     }),
   });
 }
@@ -286,7 +347,7 @@ export async function probeCapabilities(
 
   const deviceMemoryGb = adapter.getDeviceMemoryGb();
   const hardwareConcurrency = adapter.getHardwareConcurrency();
-  const tabVisibility = adapter.getTabVisibility();
+  const tabVisibility = normalizeVisibilityState(adapter.getTabVisibility());
 
   const rawSignals: RawCapabilitySignals = {
     hasWebGpu: webgpu.available,
@@ -329,7 +390,7 @@ export async function probeCapabilities(
   return Object.freeze({
     capabilities,
     tabVisibility,
-    activeTabEligible: tabVisibility === "visible" || capabilities.isNativeBridge,
+    activeTabEligible: tabVisibility === "visible",
     roles,
   });
 }
@@ -352,15 +413,16 @@ export function createVisibilityRoleController(
   const updateVisibility = (
     visibility: TabVisibilityState,
   ): DetectedCapabilityProfile => {
-    const roles = assignPeerRoles(current.capabilities, visibility, {
+    const normalized = normalizeVisibilityState(visibility);
+    const roles = assignPeerRoles(current.capabilities, normalized, {
       ...(options.allowWasmFullWorker !== undefined
         ? { allowWasmFullWorker: options.allowWasmFullWorker }
         : {}),
     });
     const next: DetectedCapabilityProfile = Object.freeze({
       capabilities: current.capabilities,
-      tabVisibility: visibility,
-      activeTabEligible: visibility === "visible" || current.capabilities.isNativeBridge,
+      tabVisibility: normalized,
+      activeTabEligible: normalized === "visible",
       roles,
     });
     const changed =

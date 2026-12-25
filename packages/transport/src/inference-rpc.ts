@@ -1,7 +1,10 @@
 import {
+  DEFAULT_INFER_TIMEOUT_MS,
   MAX_CHUNK_SIZE_BYTES,
+  MAX_INFER_CHUNKS,
   MAX_INFER_PROMPT_BYTES,
   MAX_INFER_RESPONSE_BYTES,
+  MIN_INFER_TIMEOUT_MS,
   isSafeIdentifier,
   isValidSha256Hex,
   sha256Hex,
@@ -17,6 +20,22 @@ export type InferenceRpcErrorCode =
   | "INTEGRITY_MISMATCH"
   | "TIMEOUT"
   | "WORKER_DISCONNECTED";
+
+export class InferenceRpcError extends Error {
+  public readonly code: InferenceRpcErrorCode;
+  public readonly failoverEligible: boolean;
+
+  public constructor(
+    code: InferenceRpcErrorCode,
+    message: string,
+    failoverEligible: boolean,
+  ) {
+    super(message);
+    this.name = "InferenceRpcError";
+    this.code = code;
+    this.failoverEligible = failoverEligible;
+  }
+}
 
 export interface InferRequestPayload {
   readonly requestId: string;
@@ -122,6 +141,32 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+/**
+ * Normalizes and validates an inference timeout in milliseconds into
+ * `[MIN_INFER_TIMEOUT_MS, DEFAULT_INFER_TIMEOUT_MS]` (500..30,000 ms).
+ * Rejects `NaN`, `Infinity`, or non-positive numbers fail-closed.
+ */
+export function validateInferTimeoutMs(timeoutMs: number | undefined): number {
+  if (timeoutMs === undefined) {
+    return DEFAULT_INFER_TIMEOUT_MS;
+  }
+  if (
+    typeof timeoutMs !== "number" ||
+    !Number.isFinite(timeoutMs) ||
+    timeoutMs <= 0
+  ) {
+    throw new InferenceRpcError(
+      "INVALID_REQUEST",
+      `invalid inference timeoutMs: ${String(timeoutMs)}`,
+      false,
+    );
+  }
+  return Math.max(
+    MIN_INFER_TIMEOUT_MS,
+    Math.min(Math.floor(timeoutMs), DEFAULT_INFER_TIMEOUT_MS),
+  );
+}
+
 function parseJsonObject(
   bytes: Uint8Array,
   allowedKeys: ReadonlySet<string>,
@@ -158,6 +203,9 @@ export function encodeInferRequestFrame(payload: InferRequestPayload): Uint8Arra
   if (!isSafeIdentifier(payload.requestId) || !isSafeIdentifier(payload.modelId)) {
     throw new Error("invalid requestId or modelId");
   }
+  if (typeof payload.prompt !== "string") {
+    throw new Error("prompt must be a string");
+  }
   const promptBytes = new TextEncoder().encode(payload.prompt);
   if (
     promptBytes.byteLength === 0 ||
@@ -166,6 +214,15 @@ export function encodeInferRequestFrame(payload: InferRequestPayload): Uint8Arra
     throw new Error(
       `prompt size (${promptBytes.byteLength}) exceeds bounds (1..${MAX_INFER_PROMPT_BYTES})`,
     );
+  }
+  if (
+    payload.maxTokens !== undefined &&
+    (typeof payload.maxTokens !== "number" ||
+      !Number.isSafeInteger(payload.maxTokens) ||
+      payload.maxTokens < 1 ||
+      payload.maxTokens > 1024)
+  ) {
+    throw new Error("maxTokens must be a safe integer between 1 and 1024");
   }
   const jsonBytes = new TextEncoder().encode(JSON.stringify(payload));
   return encodeFrame({
@@ -217,6 +274,17 @@ export function encodeInferChunkFrame(payload: InferChunkPayload): Uint8Array {
   if (!isSafeIdentifier(payload.requestId)) {
     throw new Error("invalid requestId in INFER_CHUNK");
   }
+  if (
+    typeof payload.seq !== "number" ||
+    !Number.isSafeInteger(payload.seq) ||
+    payload.seq < 0 ||
+    payload.seq >= MAX_INFER_CHUNKS
+  ) {
+    throw new Error("invalid seq in INFER_CHUNK");
+  }
+  if (typeof payload.delta !== "string" || payload.delta.length === 0) {
+    throw new Error("INFER_CHUNK delta must be a non-empty string");
+  }
   const jsonBytes = new TextEncoder().encode(JSON.stringify(payload));
   return encodeFrame({
     type: FrameType.INFER_CHUNK,
@@ -234,14 +302,20 @@ export function decodeInferChunkPayload(bytes: Uint8Array): InferChunkPayload {
   if (!isSafeIdentifier(requestId)) {
     throw new Error("invalid requestId in INFER_CHUNK");
   }
-  if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0) {
+  if (
+    typeof seq !== "number" ||
+    !Number.isSafeInteger(seq) ||
+    seq < 0 ||
+    seq >= MAX_INFER_CHUNKS
+  ) {
     throw new Error("invalid seq in INFER_CHUNK");
   }
   if (
     typeof delta !== "string" ||
+    delta.length === 0 ||
     new TextEncoder().encode(delta).byteLength > MAX_INFER_RESPONSE_BYTES
   ) {
-    throw new Error("invalid delta in INFER_CHUNK");
+    throw new Error("invalid or empty delta in INFER_CHUNK");
   }
   return { requestId, seq, delta };
 }
@@ -255,6 +329,14 @@ export function encodeInferCompleteFrame(
     outBytes.byteLength > MAX_INFER_RESPONSE_BYTES
   ) {
     throw new Error("INFER_COMPLETE outputText out of bounds");
+  }
+  if (
+    typeof payload.elapsedMs !== "number" ||
+    !Number.isFinite(payload.elapsedMs) ||
+    payload.elapsedMs < 0 ||
+    payload.elapsedMs > DEFAULT_INFER_TIMEOUT_MS
+  ) {
+    throw new Error("INFER_COMPLETE elapsedMs out of bounds");
   }
   const jsonBytes = new TextEncoder().encode(JSON.stringify(payload));
   return encodeFrame({
@@ -295,8 +377,13 @@ export function decodeInferCompletePayload(
   ) {
     throw new Error("INFER_COMPLETE outputText exceeds response cap");
   }
-  if (typeof elapsedMs !== "number" || !Number.isFinite(elapsedMs) || elapsedMs < 0) {
-    throw new Error("invalid elapsedMs in INFER_COMPLETE");
+  if (
+    typeof elapsedMs !== "number" ||
+    !Number.isFinite(elapsedMs) ||
+    elapsedMs < 0 ||
+    elapsedMs > DEFAULT_INFER_TIMEOUT_MS
+  ) {
+    throw new Error("invalid or over-limit elapsedMs in INFER_COMPLETE");
   }
 
   return {
@@ -345,12 +432,20 @@ export function decodeInferErrorPayload(bytes: Uint8Array): InferErrorPayload {
 }
 
 /**
- * Verifies that a completed Mode A remote inference response matches its
- * declared SHA-256 integrity digest and fits within `MAX_INFER_RESPONSE_BYTES`.
+ * Verifies that a completed Mode A remote inference response:
+ * 1. Fits within `MAX_INFER_RESPONSE_BYTES`
+ * 2. Has `elapsedMs <= maxTimeoutMs` (<= `DEFAULT_INFER_TIMEOUT_MS`)
+ * 3. Matches expected `modelId` (when supplied)
+ * 4. Matches streamed chunks (when streamed)
+ * 5. Matches its declared SHA-256 integrity digest (constant-time)
  */
 export async function verifyInferenceResponseIntegrity(
   complete: InferCompletePayload,
   streamedChunks?: readonly string[],
+  options: {
+    readonly expectedModelId?: string;
+    readonly maxTimeoutMs?: number;
+  } = {},
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
   const encoded = new TextEncoder().encode(complete.outputText);
   if (
@@ -359,6 +454,33 @@ export async function verifyInferenceResponseIntegrity(
   ) {
     return { ok: false, reason: "response byte length out of bounds" };
   }
+
+  const maxTimeoutMs = Math.min(
+    options.maxTimeoutMs ?? DEFAULT_INFER_TIMEOUT_MS,
+    DEFAULT_INFER_TIMEOUT_MS,
+  );
+  if (
+    typeof complete.elapsedMs !== "number" ||
+    !Number.isFinite(complete.elapsedMs) ||
+    complete.elapsedMs < 0 ||
+    complete.elapsedMs > maxTimeoutMs
+  ) {
+    return {
+      ok: false,
+      reason: `response elapsedMs (${String(complete.elapsedMs)}) exceeds timeout bound (${maxTimeoutMs})`,
+    };
+  }
+
+  if (
+    options.expectedModelId !== undefined &&
+    complete.modelId !== options.expectedModelId
+  ) {
+    return {
+      ok: false,
+      reason: `response modelId (${complete.modelId}) does not match requested modelId (${options.expectedModelId})`,
+    };
+  }
+
   if (streamedChunks && streamedChunks.length > 0) {
     if (streamedChunks.join("") !== complete.outputText) {
       return {
@@ -367,6 +489,7 @@ export async function verifyInferenceResponseIntegrity(
       };
     }
   }
+
   const computed = await sha256Hex(encoded);
   if (!constantTimeEqual(computed, complete.responseSha256)) {
     return {

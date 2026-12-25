@@ -368,11 +368,14 @@ export function safeParseAdapterManifest(
 }
 
 /**
- * Verifies adapter bytes against a parsed `AdapterManifestV1`, checking:
- * 1. Base-model digest compatibility
- * 2. Exact byte-length and max adapter size bounds
- * 3. Web Crypto SHA-256 content hash
- * 4. Optional external verifier receipt digest hook (Pnyx/Verify compatible)
+ * Verifies adapter bytes against an `AdapterManifestV1`, checking:
+ * 1. Full structural/bounds/rank/shape validation via `safeParseAdapterManifest`
+ * 2. Base-model digest compatibility
+ * 3. Exact byte-length and max adapter size bounds
+ * 4. Web Crypto SHA-256 content hash
+ * 5. Fail-closed external verifier receipt digest hook (Pnyx/Verify compatible):
+ *    when `verifierReceiptDigest` is declared, an `externalReceiptVerifier` MUST
+ *    be provided and return true without throwing.
  */
 export async function verifyAdapterBytes(
   manifest: AdapterManifestV1,
@@ -382,6 +385,16 @@ export async function verifyAdapterBytes(
     readonly externalReceiptVerifier?: ExternalReceiptVerifier;
   } = {},
 ): Promise<AdapterVerificationResult> {
+  const parsedManifest = safeParseAdapterManifest(manifest);
+  if (!parsedManifest.ok) {
+    return {
+      ok: false,
+      code: parsedManifest.error.code,
+      reason: parsedManifest.error.message,
+    };
+  }
+  const validated = parsedManifest.value;
+
   if (!isValidSha256Hex(loadedBaseModelDigest)) {
     return {
       ok: false,
@@ -390,7 +403,7 @@ export async function verifyAdapterBytes(
     };
   }
 
-  if (!constantTimeEqual(manifest.baseModelDigest, loadedBaseModelDigest)) {
+  if (!constantTimeEqual(validated.baseModelDigest, loadedBaseModelDigest)) {
     return {
       ok: false,
       code: "BASE_MODEL_MISMATCH",
@@ -399,19 +412,19 @@ export async function verifyAdapterBytes(
   }
 
   if (
-    adapterBytes.byteLength !== manifest.sizeBytes ||
+    adapterBytes.byteLength !== validated.sizeBytes ||
     adapterBytes.byteLength < 1 ||
     adapterBytes.byteLength > MAX_ADAPTER_BYTES
   ) {
     return {
       ok: false,
       code: "INVALID_SIZE",
-      reason: `adapter byteLength (${adapterBytes.byteLength}) does not match declared sizeBytes (${manifest.sizeBytes})`,
+      reason: `adapter byteLength (${adapterBytes.byteLength}) does not match declared sizeBytes (${validated.sizeBytes})`,
     };
   }
 
   const actualSha256 = await sha256Hex(adapterBytes);
-  if (!constantTimeEqual(actualSha256, manifest.sha256)) {
+  if (!constantTimeEqual(actualSha256, validated.sha256)) {
     return {
       ok: false,
       code: "BYTES_DIGEST_MISMATCH",
@@ -420,13 +433,21 @@ export async function verifyAdapterBytes(
   }
 
   let receiptVerified = false;
-  if (manifest.verifierReceiptDigest !== undefined) {
-    if (options.externalReceiptVerifier) {
+  if (validated.verifierReceiptDigest !== undefined) {
+    if (typeof options.externalReceiptVerifier !== "function") {
+      return {
+        ok: false,
+        code: "RECEIPT_VERIFICATION_FAILED",
+        reason:
+          "verifierReceiptDigest is present but no externalReceiptVerifier was provided",
+      };
+    }
+    try {
       const verified = await options.externalReceiptVerifier(
-        manifest.verifierReceiptDigest,
-        manifest,
+        validated.verifierReceiptDigest,
+        validated,
       );
-      if (!verified) {
+      if (verified !== true) {
         return {
           ok: false,
           code: "RECEIPT_VERIFICATION_FAILED",
@@ -434,14 +455,21 @@ export async function verifyAdapterBytes(
         };
       }
       receiptVerified = true;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        code: "RECEIPT_VERIFICATION_FAILED",
+        reason: `external verifier threw while checking receipt: ${detail}`,
+      };
     }
   }
 
   return {
     ok: true,
-    adapterId: manifest.adapterId,
+    adapterId: validated.adapterId,
     sha256: actualSha256,
-    baseModelDigest: manifest.baseModelDigest,
+    baseModelDigest: validated.baseModelDigest,
     receiptVerified,
   };
 }

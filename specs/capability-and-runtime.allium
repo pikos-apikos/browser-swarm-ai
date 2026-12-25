@@ -9,7 +9,7 @@
 config {
     heartbeat_ttl_ms: Integer = 30000
     max_infer_prompt_bytes: Integer = 16384
-    max_infer_response_bytes: Integer = 65536
+    max_infer_response_bytes: Integer = 61440
     max_infer_timeout_ms: Integer = 30000
     sha256_hex_length: Integer = 64
     max_adapter_rank: Integer = 256

@@ -96,11 +96,14 @@ describe("@browser-swarm-ai/capability", () => {
     expect(hiddenNoSeed.roles).toEqual(["client-only"]);
   });
 
-  it("supports WASM full-worker fallback when explicitly enabled on visible tabs without WebGPU", async () => {
+  it("enables WASM full-worker by default on visible tabs (spec parity) and supports strict WebGPU-only override", async () => {
     const adapter = makeAdapter({
       probeWebGpu: async () => ({ available: false }),
       getDeviceMemoryGb: () => 4,
     });
+
+    const defaultWasm = await probeCapabilities({ acceptInference: true }, adapter);
+    expect(defaultWasm.roles).toContain("full-worker");
 
     const strict = await probeCapabilities(
       { acceptInference: true, allowWasmFullWorker: false },
@@ -108,12 +111,34 @@ describe("@browser-swarm-ai/capability", () => {
     );
     expect(strict.roles).not.toContain("full-worker");
     expect(strict.roles).toContain("expert-host");
+  });
 
-    const wasmFallback = await probeCapabilities(
-      { acceptInference: true, allowWasmFullWorker: true },
-      adapter,
+  it("enforces active-tab visibility even for native bridge and strips invalid tier enum values in sanitizeCapabilityAdvertisement", async () => {
+    const hiddenBridge = await probeCapabilities(
+      { acceptInference: true, isNativeBridge: true },
+      makeAdapter({ getTabVisibility: () => "hidden" }),
     );
-    expect(wasmFallback.roles).toContain("full-worker");
+    expect(hiddenBridge.activeTabEligible).toBe(false);
+    expect(hiddenBridge.roles).not.toContain("full-worker");
+
+    const profile = await probeCapabilities({ acceptSeeding: true }, makeAdapter());
+    const tainted = {
+      ...profile.capabilities,
+      memoryTier: "RTX-4090-32GB" as unknown as typeof profile.capabilities.memoryTier,
+      gpuBufferTier: "exact-123456" as unknown as typeof profile.capabilities.gpuBufferTier,
+      storageTier: "999TB" as unknown as typeof profile.capabilities.storageTier,
+      concurrencyTier: "128-cores" as unknown as typeof profile.capabilities.concurrencyTier,
+      gpuAdapterName: "NVIDIA GeForce RTX 4090",
+    };
+    const sanitized = sanitizeCapabilityAdvertisement(tainted);
+    expect(sanitized.memoryTier).toBe("unknown");
+    expect(sanitized.gpuBufferTier).toBe("none");
+    expect(sanitized.storageTier).toBe("unknown");
+    expect(sanitized.concurrencyTier).toBe("unknown");
+    const serialized = JSON.stringify(sanitized);
+    expect(serialized).not.toContain("NVIDIA");
+    expect(serialized).not.toContain("RTX");
+    expect(assignPeerRoles(sanitized, "visible")).toEqual(["client-only"]);
   });
 
   it("demotes and restores full-worker dynamically via VisibilityRoleController", async () => {

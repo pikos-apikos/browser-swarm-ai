@@ -326,6 +326,15 @@ export function createTrackerServer(
     }
 
     if (msg.type === "directory_publish") {
+      const memberIds = rooms.get(msg.roomId);
+      if (!memberIds || !memberIds.has(conn.peerId)) {
+        sendError(
+          conn.socket,
+          "NOT_IN_ROOM",
+          "peer must announce in room before publishing to directory",
+        );
+        return;
+      }
       const now = Date.now();
       const modelsMap = new Map<string, StoredDirectoryEntry>();
       for (const model of msg.models) {
@@ -372,11 +381,12 @@ export function createTrackerServer(
     }
 
     if (msg.type === "directory_query") {
+      const MAX_DIRECTORY_QUERY_RESULTS = 100;
       const now = Date.now();
       pruneExpiredDirectoryEntries(now);
 
       const entries: DirectoryEntrySummary[] = [];
-      for (const modelsMap of directoryByPeer.values()) {
+      outer: for (const modelsMap of directoryByPeer.values()) {
         for (const entry of modelsMap.values()) {
           if (msg.modelId !== undefined && entry.modelId !== msg.modelId) {
             continue;
@@ -398,6 +408,9 @@ export function createTrackerServer(
             capabilities: entry.capabilities,
             lastHeartbeatAt: entry.lastHeartbeatAt,
           });
+          if (entries.length >= MAX_DIRECTORY_QUERY_RESULTS) {
+            break outer;
+          }
         }
       }
 

@@ -795,6 +795,40 @@ export function parseClientMessage(rawText: string): ParseClientMessageResult {
     if (!capsResult.ok) {
       return capsResult;
     }
+
+    // Cross-check advertised roles against bucketed policies and storage tier
+    const caps = capsResult.capabilities;
+    if (
+      rolesResult.roles.includes("full-worker") &&
+      !caps.policies.acceptInference
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_MESSAGE",
+        message: "full-worker role requires capabilities.policies.acceptInference=true",
+      };
+    }
+    if (rolesResult.roles.includes("chunk-seeder")) {
+      if (!caps.policies.acceptSeeding) {
+        return {
+          ok: false,
+          code: "INVALID_MESSAGE",
+          message: "chunk-seeder role requires capabilities.policies.acceptSeeding=true",
+        };
+      }
+      if (
+        caps.storageTier !== "512mb-2gb" &&
+        caps.storageTier !== "2gb-8gb" &&
+        caps.storageTier !== "8gb-plus"
+      ) {
+        return {
+          ok: false,
+          code: "INVALID_MESSAGE",
+          message: "chunk-seeder role requires eligible storageTier (>= 512mb)",
+        };
+      }
+    }
+
     const modelsResult = parseDirectoryModels(rec["models"], rolesResult.roles);
     if (!modelsResult.ok) {
       return modelsResult;

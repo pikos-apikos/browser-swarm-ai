@@ -11,6 +11,7 @@ export {
 } from "./framing.js";
 
 export {
+  InferenceRpcError,
   decodeInferChunkPayload,
   decodeInferCompletePayload,
   decodeInferErrorPayload,
@@ -19,6 +20,7 @@ export {
   encodeInferCompleteFrame,
   encodeInferErrorFrame,
   encodeInferRequestFrame,
+  validateInferTimeoutMs,
   verifyInferenceResponseIntegrity,
   type InferChunkPayload,
   type InferCompletePayload,
