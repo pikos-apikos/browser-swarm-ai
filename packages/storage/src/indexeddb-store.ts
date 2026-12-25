@@ -30,16 +30,38 @@ function makeRowKey(artifactId: string, chunkIndex: number): string {
   return `${artifactId}::${chunkIndex}`;
 }
 
+function isValidChunkIndex(chunkIndex: number): boolean {
+  return Number.isSafeInteger(chunkIndex) && chunkIndex >= 0;
+}
+
 export class IndexedDbChunkStore implements ChunkStore {
   public readonly backend = "indexeddb" as const;
   private readonly dbName: string;
   private readonly maxQuotaBytes: number;
+  private readonly sizes = new Map<string, number>();
   private dbPromise: Promise<IDBDatabase> | null = null;
   private localUsedBytes = 0;
+  private writeQueue: Promise<void> = Promise.resolve();
 
   public constructor(options: IndexedDbChunkStoreOptions = {}) {
     this.dbName = options.dbName ?? DEFAULT_DB_NAME;
-    this.maxQuotaBytes = options.maxQuotaBytes ?? DEFAULT_IDB_QUOTA_BYTES;
+    const quota = options.maxQuotaBytes ?? DEFAULT_IDB_QUOTA_BYTES;
+    if (!Number.isSafeInteger(quota) || quota < 0) {
+      throw new ChunkStorageError(
+        "BACKEND_ERROR",
+        "maxQuotaBytes must be a non-negative safe integer",
+      );
+    }
+    this.maxQuotaBytes = quota;
+  }
+
+  private enqueueWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.writeQueue.then(fn, fn);
+    this.writeQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   private openDb(): Promise<IDBDatabase> {
@@ -95,51 +117,64 @@ export class IndexedDbChunkStore implements ChunkStore {
       chunkIndex,
       data,
     );
-    const quota = await this.checkQuota(bytes.byteLength);
-    if (!quota.admitted) {
-      throw new ChunkStorageError(
-        "QUOTA_EXCEEDED",
-        `IndexedDB quota exceeded (used ${quota.usedBytes} + ${bytes.byteLength} > ${quota.quotaBytes})`,
-      );
-    }
 
-    const db = await this.openDb();
-    const artifactId = artifactStorageId(manifest);
-    const row: StoredChunkRow = {
-      key: makeRowKey(artifactId, chunkIndex),
-      artifactId,
-      chunkIndex,
-      size: bytes.byteLength,
-      bytes: bytes.buffer.slice(
-        bytes.byteOffset,
-        bytes.byteOffset + bytes.byteLength,
-      ) as ArrayBuffer,
-    };
+    return this.enqueueWrite(async () => {
+      const artifactId = artifactStorageId(manifest);
+      const rowKey = makeRowKey(artifactId, chunkIndex);
+      const prevSize = this.sizes.get(rowKey) ?? 0;
+      const deltaBytes = bytes.byteLength - prevSize;
 
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      const store = tx.objectStore(STORE_NAME);
-      store.put(row);
-      tx.oncomplete = () => {
-        this.localUsedBytes += bytes.byteLength;
-        resolve();
+      if (deltaBytes > 0) {
+        const quota = await this.checkQuota(deltaBytes);
+        if (!quota.admitted) {
+          throw new ChunkStorageError(
+            "QUOTA_EXCEEDED",
+            `IndexedDB quota exceeded (used ${quota.usedBytes} + ${deltaBytes} > ${quota.quotaBytes})`,
+          );
+        }
+      }
+
+      const db = await this.openDb();
+      const row: StoredChunkRow = {
+        key: rowKey,
+        artifactId,
+        chunkIndex,
+        size: bytes.byteLength,
+        bytes: bytes.buffer.slice(
+          bytes.byteOffset,
+          bytes.byteOffset + bytes.byteLength,
+        ) as ArrayBuffer,
       };
-      tx.onerror = () =>
-        reject(
-          new ChunkStorageError(
-            "BACKEND_ERROR",
-            `IndexedDB write failed: ${tx.error?.message ?? "unknown"}`,
-          ),
-        );
-    });
 
-    return verified;
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const store = tx.objectStore(STORE_NAME);
+        store.put(row);
+        tx.oncomplete = () => {
+          this.sizes.set(rowKey, bytes.byteLength);
+          this.localUsedBytes += deltaBytes;
+          resolve();
+        };
+        tx.onerror = () =>
+          reject(
+            new ChunkStorageError(
+              "BACKEND_ERROR",
+              `IndexedDB write failed: ${tx.error?.message ?? "unknown"}`,
+            ),
+          );
+      });
+
+      return verified;
+    });
   }
 
   public async getChunk(
     artifactId: string,
     chunkIndex: number,
   ): Promise<Uint8Array | null> {
+    if (!isValidChunkIndex(chunkIndex)) {
+      return null;
+    }
     const db = await this.openDb();
     return new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readonly");
@@ -162,6 +197,9 @@ export class IndexedDbChunkStore implements ChunkStore {
     artifactId: string,
     chunkIndex: number,
   ): Promise<boolean> {
+    if (!isValidChunkIndex(chunkIndex)) {
+      return false;
+    }
     const db = await this.openDb();
     return new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readonly");
@@ -180,29 +218,32 @@ export class IndexedDbChunkStore implements ChunkStore {
   }
 
   public async deleteArtifact(artifactId: string): Promise<void> {
-    const db = await this.openDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      const store = tx.objectStore(STORE_NAME);
-      const index = store.index("artifactId");
-      const req = index.openCursor(IDBKeyRange.only(artifactId));
-      req.onsuccess = () => {
-        const cursor = req.result;
-        if (cursor) {
-          const row = cursor.value as StoredChunkRow;
-          this.localUsedBytes = Math.max(0, this.localUsedBytes - row.size);
-          cursor.delete();
-          cursor.continue();
-        }
-      };
-      tx.oncomplete = () => resolve();
-      tx.onerror = () =>
-        reject(
-          new ChunkStorageError(
-            "BACKEND_ERROR",
-            `IndexedDB delete failed: ${tx.error?.message ?? "unknown"}`,
-          ),
-        );
+    await this.enqueueWrite(async () => {
+      const db = await this.openDb();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const store = tx.objectStore(STORE_NAME);
+        const index = store.index("artifactId");
+        const req = index.openCursor(IDBKeyRange.only(artifactId));
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (cursor) {
+            const row = cursor.value as StoredChunkRow;
+            this.sizes.delete(row.key);
+            this.localUsedBytes = Math.max(0, this.localUsedBytes - row.size);
+            cursor.delete();
+            cursor.continue();
+          }
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () =>
+          reject(
+            new ChunkStorageError(
+              "BACKEND_ERROR",
+              `IndexedDB delete failed: ${tx.error?.message ?? "unknown"}`,
+            ),
+          );
+      });
     });
   }
 
@@ -214,8 +255,10 @@ export class IndexedDbChunkStore implements ChunkStore {
       req.onsuccess = () => {
         const rows = req.result as StoredChunkRow[];
         let totalBytes = 0;
+        this.sizes.clear();
         for (const row of rows) {
           totalBytes += row.size;
+          this.sizes.set(row.key, row.size);
         }
         this.localUsedBytes = totalBytes;
         resolve({

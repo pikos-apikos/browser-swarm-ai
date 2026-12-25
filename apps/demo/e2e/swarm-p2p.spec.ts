@@ -87,12 +87,13 @@ test.describe("Real 2-Tab Browser WebRTC P2P Swarm Demo", () => {
     });
     await expect(leecherPage.locator(".chunk-cell.verified")).toHaveCount(8);
 
-    // Confirm all 8 chunks came via P2P (not HTTP fallback)
+    // Confirm all 8 chunks came via P2P (not HTTP fallback) and persisted in OPFS/IndexedDB cache
     for (let i = 0; i < 8; i += 1) {
       await expect(leecherPage.locator(`.chunk-cell[data-chunk-index="${i}"]`)).toContainText(
         "ok (p2p)",
       );
     }
+    await expect(leecherPage.locator("#cache-stats")).toContainText("chunks=8 bytes=524288");
 
     // Confirm deterministic local inference ran on Tab B over the assembled verified weights
     const inferenceText = await leecherPage.locator("#inference-output").textContent();
@@ -148,6 +149,8 @@ test.describe("Real 2-Tab Browser WebRTC P2P Swarm Demo", () => {
     await expect(leecherPage.locator('.chunk-cell[data-chunk-index="0"]')).toHaveClass(
       /rejected/,
     );
+    // Assert tampered chunk was NEVER persisted to local cache
+    await expect(leecherPage.locator("#cache-stats")).toHaveText("chunks=0 bytes=0");
 
     expect(seederErrs.consoleErrors).toEqual([]);
     expect(seederErrs.pageErrors).toEqual([]);
@@ -176,7 +179,8 @@ test.describe("Real 2-Tab Browser WebRTC P2P Swarm Demo", () => {
     await expect(page.locator("#status-badge")).toHaveText("verified", {
       timeout: 15_000,
     });
-    await expect(page.locator("#fallback-mode")).toHaveText("local-fallback");
+    await expect(page.locator("#fallback-mode")).toHaveText("local-only");
+    await expect(page.locator("#cache-stats")).toContainText("chunks=8 bytes=524288");
     await expect(page.locator(".chunk-cell.verified")).toHaveCount(8);
     await expect(page.locator("#inference-output")).toContainText("[local-q8] concept=");
 

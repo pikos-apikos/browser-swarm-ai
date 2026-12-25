@@ -1,5 +1,6 @@
 import {
   detectBucketedCapabilities,
+  isSafeIdentifier,
   selectPeerRoles,
   type ArtifactManifestV1,
 } from "@browser-swarm-ai/protocol";
@@ -29,13 +30,38 @@ function byId<T extends HTMLElement>(id: string): T {
   return el as T;
 }
 
+function resolveSafeFallbackBase(rawFallback: string | null): string {
+  const defaultBase = `${window.location.origin}/fallback`;
+  if (!rawFallback) {
+    return defaultBase;
+  }
+  try {
+    const parsed = new URL(rawFallback, window.location.origin);
+    if (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.origin === window.location.origin
+    ) {
+      return parsed.href.replace(/\/+$/, "");
+    }
+  } catch {
+    // Reject malformed URLs
+  }
+  return defaultBase;
+}
+
 const params = new URLSearchParams(window.location.search);
 const defaultTrackerUrl =
   params.get("tracker") ??
   `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.hostname}:8787`;
-const defaultRoomId = params.get("room") ?? DEMO_MODEL_ID;
-const defaultFallbackBase = params.get("fallback") ?? `${window.location.origin}/fallback`;
-const storeNamespace = params.get("ns") ?? `bsa-demo-${Math.random().toString(16).slice(2, 10)}`;
+const rawRoom = params.get("room");
+const defaultRoomId =
+  rawRoom && isSafeIdentifier(rawRoom) ? rawRoom : DEMO_MODEL_ID;
+const defaultFallbackBase = resolveSafeFallbackBase(params.get("fallback"));
+const rawNs = params.get("ns");
+const storeNamespace =
+  rawNs && isSafeIdentifier(rawNs)
+    ? rawNs
+    : `bsa-demo-${Math.random().toString(16).slice(2, 10)}`;
 
 const trackerInput = byId<HTMLInputElement>("tracker-url");
 const roomInput = byId<HTMLInputElement>("room-id");
@@ -50,6 +76,7 @@ const btnInfer = byId<HTMLButtonElement>("btn-infer");
 const statusBadge = byId<HTMLElement>("status-badge");
 const peerIdEl = byId<HTMLElement>("peer-id");
 const storageBackendEl = byId<HTMLElement>("storage-backend");
+const cacheStatsEl = byId<HTMLElement>("cache-stats");
 const fallbackModeEl = byId<HTMLElement>("fallback-mode");
 const capabilitiesEl = byId<HTMLElement>("capabilities-view");
 const rolesEl = byId<HTMLElement>("roles-view");
@@ -76,6 +103,12 @@ function appendLog(message: string): void {
 
 function setStatus(text: string): void {
   statusBadge.textContent = text;
+}
+
+async function refreshCacheStats(): Promise<void> {
+  if (!store) return;
+  const stats = await store.getStats();
+  cacheStatsEl.textContent = `chunks=${stats.chunkCount} bytes=${stats.totalBytes}`;
 }
 
 function renderChunkGrid(count: number): void {
@@ -111,6 +144,7 @@ async function init(): Promise<void> {
 
   store = await createChunkStore({ namespace: storeNamespace });
   storageBackendEl.textContent = store.backend;
+  await refreshCacheStats();
 
   manifest = await buildDeterministicMicroModelManifest();
   manifestEl.textContent = JSON.stringify(
@@ -142,6 +176,7 @@ btnSeed.addEventListener("click", () => {
       await store.putVerifiedChunk(manifest, i, slice);
       markChunk(i, "seeded", "seeded");
     }
+    await refreshCacheStats();
 
     client = new WebRtcSwarmClient({
       trackerUrl: trackerInput.value.trim(),
@@ -223,6 +258,7 @@ btnDownload.addEventListener("click", () => {
       fallbackModeEl.textContent = result.fallbackMode;
       assembledBytes = await assembleVerifiedArtifact(manifest, store);
       const cachedCheck = await store.hasChunk(artifactStorageId(manifest), 0);
+      await refreshCacheStats();
       appendLog(
         `Verified ${result.verifiedChunks}/${result.totalChunks} chunks (fallback=${result.fallbackChunksUsed}, cached=${cachedCheck}).`,
       );
@@ -233,6 +269,7 @@ btnDownload.addEventListener("click", () => {
       const out = await runLocalMicroInference(assembledBytes, promptInput.value);
       inferenceOutputEl.textContent = out.summary;
     } catch (err) {
+      await refreshCacheStats();
       const message = err instanceof Error ? err.message : String(err);
       setStatus("failed-closed");
       if (!rejectionAlertEl.textContent) {

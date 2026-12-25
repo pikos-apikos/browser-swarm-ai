@@ -164,11 +164,6 @@ export function createTrackerServer(
   }
 
   function handleMessage(conn: PeerConnection, data: RawData): void {
-    if (!checkRateLimit(conn, Date.now())) {
-      sendError(conn.socket, "RATE_LIMITED", "message rate limit exceeded");
-      return;
-    }
-
     if (rawDataByteLength(data) > maxFrameBytes) {
       sendError(
         conn.socket,
@@ -339,6 +334,10 @@ export function createTrackerServer(
           });
 
           socket.on("message", (data, isBinary) => {
+            if (!checkRateLimit(conn, Date.now())) {
+              sendError(socket, "RATE_LIMITED", "message rate limit exceeded");
+              return;
+            }
             if (isBinary) {
               sendError(socket, "INVALID_MESSAGE", "binary signaling frames are not supported");
               return;

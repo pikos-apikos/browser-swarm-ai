@@ -1,4 +1,7 @@
-import type { ArtifactManifestV1 } from "@browser-swarm-ai/protocol";
+import {
+  verifyManifestChunk,
+  type ArtifactManifestV1,
+} from "@browser-swarm-ai/protocol";
 import {
   ChunkStorageError,
   artifactStorageId,
@@ -13,7 +16,10 @@ export interface PeerChunkSource {
   disconnect(reason: string): void;
 }
 
-export type FallbackMode = "swarm-multi-peer" | "degraded-single-peer" | "local-fallback";
+export type FallbackMode =
+  | "swarm-multi-peer"
+  | "degraded-single-peer"
+  | "local-only";
 
 export interface CorruptChunkEvent {
   readonly peerId: string;
@@ -52,11 +58,12 @@ export interface SwarmDownloadResult {
 /**
  * Downloads all chunks of a validated `ArtifactManifestV1` using rarest-first
  * scheduling across available peers, verifying every chunk's SHA-256 BEFORE
- * persisting to `ChunkStore`.
+ * persisting to `ChunkStore` and revalidating any pre-cached chunks.
  *
  * - Rejects and bans any peer serving a corrupt/tampered chunk, then retries
  *   from a healthy peer or verified degraded fallback.
- * - Falls back cleanly to `fallbackFetchChunk` when no peers are available.
+ * - Falls back cleanly to `fallbackFetchChunk` (`local-only` mode) when no
+ *   peers are available.
  */
 export async function downloadVerifiedArtifact(
   options: SwarmDownloadOptions,
@@ -66,10 +73,22 @@ export async function downloadVerifiedArtifact(
   const bannedPeers = new Set<string>();
   const pending = new Set<number>();
 
+  // Zero-trust cache revalidation: only skip a cached chunk if its SHA-256 still matches
   for (const chunk of manifest.chunks) {
-    if (!(await store.hasChunk(artId, chunk.index))) {
-      pending.add(chunk.index);
+    const cached = await store.getChunk(artId, chunk.index);
+    if (cached) {
+      const check = await verifyManifestChunk(manifest, chunk.index, cached);
+      if (check.ok) {
+        options.onChunkVerified?.({
+          chunkIndex: chunk.index,
+          source: "cache",
+          sha256: check.sha256,
+          size: check.size,
+        });
+        continue;
+      }
     }
+    pending.add(chunk.index);
   }
 
   let bytesDownloaded = 0;
@@ -137,7 +156,7 @@ export async function downloadVerifiedArtifact(
     } else if (activePeers.length === 1) {
       updateFallbackMode("degraded-single-peer");
     } else {
-      updateFallbackMode("local-fallback");
+      updateFallbackMode("local-only");
     }
 
     const batch: Array<Promise<void>> = [];
@@ -185,7 +204,6 @@ export async function downloadVerifiedArtifact(
             ) {
               throw err;
             } else {
-              // Transient peer error or disconnect: ban for this download pass so we retry another peer or fallback
               bannedPeers.add(peer.peerId);
               peer.disconnect("chunk request failed");
             }
@@ -201,14 +219,13 @@ export async function downloadVerifiedArtifact(
       continue;
     }
 
-    // No active peers can serve remaining chunks: use verified degraded fallback if configured
     if (!fallbackFetchChunk) {
       throw new Error(
         `unable to fetch ${pending.size} remaining chunk(s): no healthy peers and no fallback configured`,
       );
     }
 
-    updateFallbackMode("local-fallback");
+    updateFallbackMode("local-only");
     const nextChunk = pending.values().next().value as number;
     const rawBytes = await fallbackFetchChunk(nextChunk);
     const verified = await store.putVerifiedChunk(manifest, nextChunk, rawBytes);
@@ -235,7 +252,8 @@ export async function downloadVerifiedArtifact(
 }
 
 /**
- * Reassembles a complete artifact from verified chunks in `ChunkStore`.
+ * Reassembles a complete artifact from `ChunkStore`, re-verifying EVERY chunk's
+ * SHA-256 digest against the manifest before assembly (zero-trust cache read).
  */
 export async function assembleVerifiedArtifact(
   manifest: ArtifactManifestV1,
@@ -249,6 +267,12 @@ export async function assembleVerifiedArtifact(
     const chunk = await store.getChunk(artId, desc.index);
     if (!chunk || chunk.byteLength !== desc.size) {
       throw new Error(`missing or incomplete verified chunk ${desc.index}`);
+    }
+    const verified = await verifyManifestChunk(manifest, desc.index, chunk);
+    if (!verified.ok) {
+      throw new Error(
+        `cached chunk ${desc.index} failed SHA-256 revalidation: ${verified.reason}`,
+      );
     }
     assembled.set(chunk, offset);
     offset += chunk.byteLength;

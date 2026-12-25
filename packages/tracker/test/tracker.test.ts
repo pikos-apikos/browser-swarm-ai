@@ -259,4 +259,29 @@ describe("WebSocket signaling tracker server", () => {
     await a.close();
     await b.close();
   });
+
+  it("rate-limits binary frame floods before rejecting unsupported binary frames", async () => {
+    const server = createTrackerServer({
+      rateLimitWindowMs: 5_000,
+      rateLimitMaxMessages: 2,
+    });
+    servers.push(server);
+    const { url } = await server.start();
+    const client = await connectClient(url);
+
+    client.ws.send(Buffer.from([0x01, 0x02]));
+    const r1 = await client.nextMessage();
+    expect(r1).toMatchObject({ type: "error", code: "INVALID_MESSAGE" });
+
+    client.ws.send(Buffer.from([0x03, 0x04]));
+    const r2 = await client.nextMessage();
+    expect(r2).toMatchObject({ type: "error", code: "INVALID_MESSAGE" });
+
+    // Third binary frame hits rate limit instead of bypassing it
+    client.ws.send(Buffer.from([0x05, 0x06]));
+    const r3 = await client.nextMessage();
+    expect(r3).toMatchObject({ type: "error", code: "RATE_LIMITED" });
+
+    await client.close();
+  });
 });

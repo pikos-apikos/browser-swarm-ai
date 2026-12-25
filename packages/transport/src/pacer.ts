@@ -32,8 +32,9 @@ export interface SctpChannelPacerOptions {
 
 /**
  * SCTP-aware data channel pacer respecting the 128 KiB browser SCTP window.
- * Configures `bufferedAmountLowThreshold <= 64 KiB` and pauses sends on
- * backpressure until `bufferedamountlow` fires.
+ * Serializes sends per channel via an internal mutex queue and re-checks
+ * `bufferedAmount` in a loop after `bufferedamountlow` so concurrent callers
+ * never overshoot `SCTP_WINDOW_BYTES` (131,072 bytes).
  */
 export class SctpChannelPacer {
   public readonly channel: DataChannelLike;
@@ -44,6 +45,7 @@ export class SctpChannelPacer {
   private bytesSent = 0;
   private backpressureWaits = 0;
   private state: PacingState;
+  private sendQueue: Promise<void> = Promise.resolve();
 
   public constructor(
     channel: DataChannelLike,
@@ -73,16 +75,19 @@ export class SctpChannelPacer {
     };
   }
 
-  private waitForBufferDrain(incomingFrameBytes: number): Promise<void> {
+  private needsBackpressure(incomingFrameBytes: number): boolean {
+    return (
+      this.channel.bufferedAmount + incomingFrameBytes > this.maxBufferedBytes ||
+      this.channel.bufferedAmount > this.lowThresholdBytes
+    );
+  }
+
+  private waitForBufferDrainOnce(incomingFrameBytes: number): Promise<void> {
     if (this.channel.readyState !== "open") {
       this.state = "closed";
       return Promise.reject(new Error("data channel is not open"));
     }
-    const canSendNow = () =>
-      this.channel.bufferedAmount <= this.lowThresholdBytes &&
-      this.channel.bufferedAmount + incomingFrameBytes <= this.maxBufferedBytes;
-
-    if (canSendNow()) {
+    if (!this.needsBackpressure(incomingFrameBytes)) {
       return Promise.resolve();
     }
 
@@ -98,7 +103,7 @@ export class SctpChannelPacer {
       };
 
       const onLow = () => {
-        if (canSendNow()) {
+        if (!this.needsBackpressure(incomingFrameBytes)) {
           cleanup();
           this.state = "open";
           resolve();
@@ -121,7 +126,7 @@ export class SctpChannelPacer {
       this.channel.addEventListener("error", onClose);
 
       // Re-check in case bufferedAmount drained before listener attachment
-      if (canSendNow()) {
+      if (!this.needsBackpressure(incomingFrameBytes)) {
         cleanup();
         this.state = "open";
         resolve();
@@ -129,22 +134,11 @@ export class SctpChannelPacer {
     });
   }
 
-  public async sendFrame(frame: Uint8Array): Promise<void> {
+  private async sendFrameSerialized(frame: Uint8Array): Promise<void> {
     if (frame.byteLength > this.maxBufferedBytes) {
       throw new Error(
         `frame (${frame.byteLength} bytes) exceeds SCTP window bound (${this.maxBufferedBytes} bytes)`,
       );
-    }
-    if (this.channel.readyState !== "open") {
-      this.state = "closed";
-      throw new Error("cannot send on non-open data channel");
-    }
-
-    if (
-      this.channel.bufferedAmount + frame.byteLength > this.maxBufferedBytes ||
-      this.channel.bufferedAmount > this.lowThresholdBytes
-    ) {
-      await this.waitForBufferDrain(frame.byteLength);
     }
 
     const sendBuf =
@@ -154,9 +148,34 @@ export class SctpChannelPacer {
         ? (frame as Uint8Array<ArrayBuffer>)
         : new Uint8Array(frame);
 
+    while (this.needsBackpressure(sendBuf.byteLength)) {
+      if (this.channel.readyState !== "open") {
+        this.state = "closed";
+        throw new Error("cannot send on non-open data channel");
+      }
+      await this.waitForBufferDrainOnce(sendBuf.byteLength);
+    }
+
+    if (this.channel.readyState !== "open") {
+      this.state = "closed";
+      throw new Error("cannot send on non-open data channel");
+    }
+
     this.channel.send(sendBuf);
     this.framesSent += 1;
-    this.bytesSent += frame.byteLength;
+    this.bytesSent += sendBuf.byteLength;
+  }
+
+  public sendFrame(frame: Uint8Array): Promise<void> {
+    const task = this.sendQueue.then(
+      () => this.sendFrameSerialized(frame),
+      () => this.sendFrameSerialized(frame),
+    );
+    this.sendQueue = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
   }
 }
 

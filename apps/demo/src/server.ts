@@ -13,13 +13,15 @@ export interface DemoHttpServer {
   stop(): Promise<void>;
 }
 
-const MIME_BY_PATH: Record<string, string> = {
-  "/": "text/html; charset=utf-8",
-  "/index.html": "text/html; charset=utf-8",
-  "/app.js": "application/javascript; charset=utf-8",
-  "/app.js.map": "application/json; charset=utf-8",
-  "/styles.css": "text/css; charset=utf-8",
-};
+const MIME_BY_PATH = new Map<string, string>([
+  ["/", "text/html; charset=utf-8"],
+  ["/index.html", "text/html; charset=utf-8"],
+  ["/app.js", "application/javascript; charset=utf-8"],
+  ["/app.js.map", "application/json; charset=utf-8"],
+  ["/styles.css", "text/css; charset=utf-8"],
+]);
+
+const CSP_HEADER = "default-src 'self'; connect-src 'self' ws: wss:";
 
 /**
  * Self-contained HTTP server serving the bundled zero-CDN browser demo and
@@ -43,6 +45,13 @@ export function createDemoHttpServer(options: {
       return new Promise((resolvePromise, rejectPromise) => {
         const srv = createServer((req, res) => {
           void (async () => {
+            const method = req.method ?? "GET";
+            if (method !== "GET" && method !== "HEAD") {
+              res.writeHead(405, { Allow: "GET, HEAD" });
+              res.end("method not allowed");
+              return;
+            }
+
             const urlObj = new URL(req.url ?? "/", `http://${host}`);
             const pathname = urlObj.pathname;
 
@@ -55,8 +64,9 @@ export function createDemoHttpServer(options: {
                   "Content-Type": "application/octet-stream",
                   "Content-Length": String(chunk.byteLength),
                   "Cache-Control": "no-store",
+                  "X-Content-Type-Options": "nosniff",
                 });
-                res.end(chunk);
+                res.end(method === "HEAD" ? undefined : chunk);
                 return;
               }
               res.writeHead(404);
@@ -64,7 +74,7 @@ export function createDemoHttpServer(options: {
               return;
             }
 
-            const mime = MIME_BY_PATH[pathname];
+            const mime = MIME_BY_PATH.get(pathname);
             if (!mime) {
               res.writeHead(404);
               res.end("not found");
@@ -77,8 +87,9 @@ export function createDemoHttpServer(options: {
             res.writeHead(200, {
               "Content-Type": mime,
               "X-Content-Type-Options": "nosniff",
+              "Content-Security-Policy": CSP_HEADER,
             });
-            res.end(contents);
+            res.end(method === "HEAD" ? undefined : contents);
           })().catch(() => {
             res.writeHead(500);
             res.end("internal server error");

@@ -157,6 +157,43 @@ describe("Binary framing & SCTP-aware backpressure pacing", () => {
     await expect(pacer.sendFrame(new Uint8Array(SCTP_WINDOW_BYTES + 1))).rejects.toThrow();
   });
 
+  it("serializes concurrent 64 KiB sends without overshooting SCTP_WINDOW_BYTES and rejects cleanly on close", async () => {
+    const dc = new MockDataChannel("swarm-ch-concurrent");
+    let peakBuffered = 0;
+    const origSend = dc.send.bind(dc);
+    dc.send = (data) => {
+      origSend(data);
+      if (dc.bufferedAmount > peakBuffered) {
+        peakBuffered = dc.bufferedAmount;
+      }
+    };
+
+    const pacer = new SctpChannelPacer(dc);
+    const frame = new Uint8Array(65_548); // 12B header + 64 KiB chunk
+
+    // Fire 3 concurrent sends simultaneously on the same pacer
+    const p1 = pacer.sendFrame(frame);
+    const p2 = pacer.sendFrame(frame);
+    const p3 = pacer.sendFrame(frame);
+
+    await new Promise((r) => setTimeout(r, 15));
+    expect(peakBuffered).toBeLessThanOrEqual(SCTP_WINDOW_BYTES);
+    expect(dc.sent).toHaveLength(1);
+
+    // Drain after first frame -> second frame sends, third stays queued
+    dc.drainTo(0);
+    await p1;
+    await new Promise((r) => setTimeout(r, 15));
+    expect(peakBuffered).toBeLessThanOrEqual(SCTP_WINDOW_BYTES);
+    expect(dc.sent).toHaveLength(2);
+
+    // Close channel while p3 is awaiting bufferedamountlow -> rejects promptly without hanging
+    dc.close();
+    await p2;
+    await expect(p3).rejects.toThrow(/closed|not open/);
+    expect(peakBuffered).toBeLessThanOrEqual(SCTP_WINDOW_BYTES);
+  });
+
   it("stripes frames across multiple parallel data channels via MultiChannelPacer", async () => {
     const ch0 = new MockDataChannel("swarm-ch-0");
     const ch1 = new MockDataChannel("swarm-ch-1");
@@ -250,10 +287,39 @@ describe("Swarm downloader: bad-peer rejection and degraded fallback", () => {
 
     expect(result.verifiedChunks).toBe(3);
     expect(result.fallbackChunksUsed).toBe(3);
-    expect(result.fallbackMode).toBe("local-fallback");
-    expect(modes).toContain("local-fallback");
+    expect(result.fallbackMode).toBe("local-only");
+    expect(modes).toContain("local-only");
 
     const assembled = await assembleVerifiedArtifact(manifest, store);
     expect(assembled.byteLength).toBe(3 * 1024);
+  });
+
+  it("revalidates cached chunks on assembleVerifiedArtifact and fails closed on tampered cache", async () => {
+    const { manifest, chunks } = await makeMultiChunkArtifact(2, 1024);
+    const store = new MemoryChunkStore();
+    await store.putVerifiedChunk(manifest, 0, chunks[0]!);
+    await store.putVerifiedChunk(manifest, 1, chunks[1]!);
+
+    // Simulate tampered storage returning corrupted bytes for chunk 1
+    const tamperedStore = {
+      ...store,
+      backend: store.backend,
+      putVerifiedChunk: store.putVerifiedChunk.bind(store),
+      hasChunk: store.hasChunk.bind(store),
+      deleteArtifact: store.deleteArtifact.bind(store),
+      getStats: store.getStats.bind(store),
+      checkQuota: store.checkQuota.bind(store),
+      getChunk: async (artId: string, idx: number) => {
+        const bytes = await store.getChunk(artId, idx);
+        if (bytes && idx === 1) {
+          bytes[0] = (bytes[0]! ^ 0xff) & 0xff;
+        }
+        return bytes;
+      },
+    };
+
+    await expect(
+      assembleVerifiedArtifact(manifest, tamperedStore),
+    ).rejects.toThrow(/failed SHA-256 revalidation/);
   });
 });

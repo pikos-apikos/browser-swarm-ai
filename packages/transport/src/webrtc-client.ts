@@ -2,6 +2,7 @@ import type { ArtifactManifestV1, PeerRole } from "@browser-swarm-ai/protocol";
 import { artifactStorageId, type ChunkStore } from "@browser-swarm-ai/storage";
 import {
   FrameType,
+  MAX_FRAME_BYTES,
   decodeFrame,
   encodeFrame,
 } from "./framing.js";
@@ -81,6 +82,15 @@ interface RemotePeerSession extends PeerChunkSource {
   >;
   readonly readyPromise: Promise<void>;
   markReady: () => void;
+  rejectPendingRequests: (reason: string) => void;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value) as unknown;
+  return proto === Object.prototype || proto === null;
 }
 
 /**
@@ -138,18 +148,38 @@ export class WebRtcSwarmClient {
     return new Promise<string>((resolve, reject) => {
       const ws = new WebSocket(this.options.trackerUrl);
       this.ws = ws;
-      let resolved = false;
+      let settled = false;
+
+      const failConnect = (reason: string) => {
+        if (!settled) {
+          settled = true;
+          this.ws = null;
+          reject(new Error(reason));
+        }
+      };
 
       ws.addEventListener("error", () => {
-        if (!resolved) {
-          resolved = true;
-          reject(new Error("WebSocket tracker connection error"));
-        }
+        failConnect("WebSocket tracker connection error");
+      });
+
+      ws.addEventListener("close", () => {
+        failConnect("WebSocket tracker closed before welcome");
       });
 
       ws.addEventListener("message", (evt) => {
-        const msg = JSON.parse(String(evt.data)) as TrackerServerMsg;
-        if (msg.type === "welcome") {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(String(evt.data)) as unknown;
+        } catch {
+          this.options.onLog?.("Ignored malformed JSON message from tracker");
+          return;
+        }
+        if (!isPlainObject(parsed) || typeof parsed["type"] !== "string") {
+          this.options.onLog?.("Ignored non-object message from tracker");
+          return;
+        }
+        const msg = parsed as unknown as TrackerServerMsg;
+        if (msg.type === "welcome" && typeof msg.peerId === "string") {
           this.localPeerId = msg.peerId;
           this.sendTracker({
             type: "announce",
@@ -157,13 +187,16 @@ export class WebRtcSwarmClient {
             roles: this.options.roles,
             hasChunks: ownedChunks,
           });
-          if (!resolved) {
-            resolved = true;
+          if (!settled) {
+            settled = true;
             resolve(msg.peerId);
           }
           return;
         }
-        void this.handleTrackerMessage(msg);
+        this.handleTrackerMessage(msg).catch((err: unknown) => {
+          const detail = err instanceof Error ? err.message : String(err);
+          this.options.onLog?.(`Signaling handler error: ${detail}`);
+        });
       });
     });
   }
@@ -340,6 +373,14 @@ export class WebRtcSwarmClient {
       markReady = resolve;
     });
 
+    const rejectPendingRequests = (reason: string) => {
+      for (const [idx, req] of Array.from(pendingRequests.entries())) {
+        clearTimeout(req.timer);
+        pendingRequests.delete(idx);
+        req.reject(new Error(`peer ${peerId} disconnected: ${reason}`));
+      }
+    };
+
     const session: RemotePeerSession = {
       peerId,
       pc,
@@ -348,6 +389,7 @@ export class WebRtcSwarmClient {
       pendingRequests,
       readyPromise,
       markReady,
+      rejectPendingRequests,
       isOpen: () => pacer.getOpenChannelCount() > 0,
       hasChunk: (idx: number) => availableChunks.has(idx),
       requestChunk: async (chunkIndex: number) => {
@@ -358,22 +400,27 @@ export class WebRtcSwarmClient {
           type: FrameType.CHUNK_REQUEST,
           chunkIndex,
         });
+        let timer: ReturnType<typeof setTimeout> | undefined;
         const responsePromise = new Promise<Uint8Array>((resolve, reject) => {
-          const timer = setTimeout(() => {
+          timer = setTimeout(() => {
             pendingRequests.delete(chunkIndex);
             reject(new Error(`chunk ${chunkIndex} request to ${peerId} timed out`));
           }, this.requestTimeoutMs);
           pendingRequests.set(chunkIndex, { resolve, reject, timer });
         });
-        await pacer.sendFrame(frame);
+        try {
+          await pacer.sendFrame(frame);
+        } catch (err) {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+          }
+          pendingRequests.delete(chunkIndex);
+          throw err;
+        }
         return responsePromise;
       },
       disconnect: (reason: string) => {
-        for (const [idx, req] of Array.from(pendingRequests.entries())) {
-          clearTimeout(req.timer);
-          req.reject(new Error(`peer ${peerId} disconnected: ${reason}`));
-          pendingRequests.delete(idx);
-        }
+        rejectPendingRequests(reason);
         pc.close();
         this.options.onPeerDisconnected?.(peerId, reason);
       },
@@ -397,6 +444,24 @@ export class WebRtcSwarmClient {
       }
     });
 
+    const handleConnectionTearDown = () => {
+      const state = pc.connectionState;
+      const iceState = pc.iceConnectionState;
+      if (
+        state === "failed" ||
+        state === "closed" ||
+        state === "disconnected" ||
+        iceState === "failed" ||
+        iceState === "closed" ||
+        iceState === "disconnected"
+      ) {
+        rejectPendingRequests(`peer connection ${state || iceState}`);
+      }
+    };
+
+    pc.addEventListener("connectionstatechange", handleConnectionTearDown);
+    pc.addEventListener("iceconnectionstatechange", handleConnectionTearDown);
+
     pc.addEventListener("datachannel", (evt) => {
       this.attachDataChannel(session, evt.channel);
     });
@@ -417,8 +482,16 @@ export class WebRtcSwarmClient {
       this.options.onPeerConnected?.(session.peerId);
     });
 
+    dc.addEventListener("close", () => {
+      if (session.pacer.getOpenChannelCount() === 0) {
+        session.rejectPendingRequests("all data channels closed");
+      }
+    });
+
     dc.addEventListener("message", (evt) => {
-      void this.handleChannelMessage(session, evt.data);
+      this.handleChannelMessage(session, evt.data).catch(() => {
+        // Guard against unhandled rejections during teardown
+      });
     });
   }
 
@@ -428,8 +501,16 @@ export class WebRtcSwarmClient {
   ): Promise<void> {
     let buffer: ArrayBuffer;
     if (rawData instanceof ArrayBuffer) {
+      if (rawData.byteLength > MAX_FRAME_BYTES) {
+        session.disconnect("oversized binary frame");
+        return;
+      }
       buffer = rawData;
     } else if (rawData instanceof Blob) {
+      if (rawData.size > MAX_FRAME_BYTES) {
+        session.disconnect("oversized Blob frame");
+        return;
+      }
       buffer = await rawData.arrayBuffer();
     } else {
       return;
@@ -474,7 +555,7 @@ export class WebRtcSwarmClient {
           }),
         );
       } catch {
-        // Remote peer disconnected or closed DataChannel while serving chunk; ignore cleanly
+        // Remote peer disconnected or closed DataChannel while serving chunk
       }
       return;
     }

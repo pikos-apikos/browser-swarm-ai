@@ -1,4 +1,4 @@
-import type { ArtifactManifestV1 } from "@browser-swarm-ai/protocol";
+import { isSafeIdentifier, type ArtifactManifestV1 } from "@browser-swarm-ai/protocol";
 import {
   ChunkStorageError,
   artifactStorageId,
@@ -22,16 +22,41 @@ interface OpfsStorageManager {
   getDirectory?: () => Promise<FileSystemDirectoryHandle>;
 }
 
+function isValidChunkIndex(chunkIndex: number): boolean {
+  return Number.isSafeInteger(chunkIndex) && chunkIndex >= 0;
+}
+
 export class OpfsChunkStore implements ChunkStore {
   public readonly backend = "opfs" as const;
   private readonly rootDirName: string;
   private readonly maxQuotaBytes: number;
   private readonly sizes = new Map<string, number>();
   private totalBytes = 0;
+  private writeQueue: Promise<void> = Promise.resolve();
 
   public constructor(options: OpfsChunkStoreOptions = {}) {
-    this.rootDirName = options.rootDirName ?? DEFAULT_OPFS_ROOT;
-    this.maxQuotaBytes = options.maxQuotaBytes ?? DEFAULT_OPFS_QUOTA_BYTES;
+    const rawRoot = options.rootDirName ?? DEFAULT_OPFS_ROOT;
+    this.rootDirName = isSafeIdentifier(rawRoot)
+      ? rawRoot
+      : `ns-${encodeSafeFilename(rawRoot).slice(0, 64)}`;
+
+    const quota = options.maxQuotaBytes ?? DEFAULT_OPFS_QUOTA_BYTES;
+    if (!Number.isSafeInteger(quota) || quota < 0) {
+      throw new ChunkStorageError(
+        "BACKEND_ERROR",
+        "maxQuotaBytes must be a non-negative safe integer",
+      );
+    }
+    this.maxQuotaBytes = quota;
+  }
+
+  private enqueueWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.writeQueue.then(fn, fn);
+    this.writeQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   private async getRootDir(): Promise<FileSystemDirectoryHandle> {
@@ -81,47 +106,58 @@ export class OpfsChunkStore implements ChunkStore {
       data,
     );
 
-    const quota = await this.checkQuota(bytes.byteLength);
-    if (!quota.admitted) {
-      throw new ChunkStorageError(
-        "QUOTA_EXCEEDED",
-        `OPFS quota exceeded (used ${quota.usedBytes} + ${bytes.byteLength} > ${quota.quotaBytes})`,
-      );
-    }
+    return this.enqueueWrite(async () => {
+      const artifactId = artifactStorageId(manifest);
+      const sizeKey = `${artifactId}::${chunkIndex}`;
+      const prevSize = this.sizes.get(sizeKey) ?? 0;
+      const deltaBytes = bytes.byteLength - prevSize;
 
-    const artifactId = artifactStorageId(manifest);
-    const dir = await this.getArtifactDir(artifactId, true);
-    if (!dir) {
-      throw new ChunkStorageError("BACKEND_ERROR", "unable to open OPFS directory");
-    }
+      if (deltaBytes > 0) {
+        const quota = await this.checkQuota(deltaBytes);
+        if (!quota.admitted) {
+          throw new ChunkStorageError(
+            "QUOTA_EXCEEDED",
+            `OPFS quota exceeded (used ${quota.usedBytes} + ${deltaBytes} > ${quota.quotaBytes})`,
+          );
+        }
+      }
 
-    const fileHandle = await dir.getFileHandle(`chunk-${chunkIndex}.bin`, {
-      create: true,
+      const dir = await this.getArtifactDir(artifactId, true);
+      if (!dir) {
+        throw new ChunkStorageError("BACKEND_ERROR", "unable to open OPFS directory");
+      }
+
+      const fileHandle = await dir.getFileHandle(`chunk-${chunkIndex}.bin`, {
+        create: true,
+      });
+      const writable = await fileHandle.createWritable();
+      try {
+        await writable.write(
+          bytes.buffer.slice(
+            bytes.byteOffset,
+            bytes.byteOffset + bytes.byteLength,
+          ) as ArrayBuffer,
+        );
+        await writable.close();
+      } catch (err) {
+        await writable.abort().catch(() => {});
+        throw err;
+      }
+
+      this.sizes.set(sizeKey, bytes.byteLength);
+      this.totalBytes += deltaBytes;
+
+      return verified;
     });
-    const writable = await fileHandle.createWritable();
-    try {
-      await writable.write(
-        bytes.buffer.slice(
-          bytes.byteOffset,
-          bytes.byteOffset + bytes.byteLength,
-        ) as ArrayBuffer,
-      );
-    } finally {
-      await writable.close();
-    }
-
-    const sizeKey = `${artifactId}::${chunkIndex}`;
-    const prev = this.sizes.get(sizeKey) ?? 0;
-    this.sizes.set(sizeKey, bytes.byteLength);
-    this.totalBytes += bytes.byteLength - prev;
-
-    return verified;
   }
 
   public async getChunk(
     artifactId: string,
     chunkIndex: number,
   ): Promise<Uint8Array | null> {
+    if (!isValidChunkIndex(chunkIndex)) {
+      return null;
+    }
     const dir = await this.getArtifactDir(artifactId, false);
     if (!dir) {
       return null;
@@ -139,6 +175,9 @@ export class OpfsChunkStore implements ChunkStore {
     artifactId: string,
     chunkIndex: number,
   ): Promise<boolean> {
+    if (!isValidChunkIndex(chunkIndex)) {
+      return false;
+    }
     const dir = await this.getArtifactDir(artifactId, false);
     if (!dir) {
       return false;
@@ -152,20 +191,22 @@ export class OpfsChunkStore implements ChunkStore {
   }
 
   public async deleteArtifact(artifactId: string): Promise<void> {
-    const root = await this.getRootDir();
-    const dirName = encodeSafeFilename(artifactId);
-    try {
-      await root.removeEntry(dirName, { recursive: true });
-    } catch {
-      // Already absent
-    }
-    const prefix = `${artifactId}::`;
-    for (const [k, size] of Array.from(this.sizes.entries())) {
-      if (k.startsWith(prefix)) {
-        this.totalBytes = Math.max(0, this.totalBytes - size);
-        this.sizes.delete(k);
+    await this.enqueueWrite(async () => {
+      const root = await this.getRootDir();
+      const dirName = encodeSafeFilename(artifactId);
+      try {
+        await root.removeEntry(dirName, { recursive: true });
+      } catch {
+        // Already absent
       }
-    }
+      const prefix = `${artifactId}::`;
+      for (const [k, size] of Array.from(this.sizes.entries())) {
+        if (k.startsWith(prefix)) {
+          this.totalBytes = Math.max(0, this.totalBytes - size);
+          this.sizes.delete(k);
+        }
+      }
+    });
   }
 
   public async getStats(): Promise<ChunkStoreStats> {
