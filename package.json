@@ -1,0 +1,28 @@
+{
+  "name": "browser-swarm-ai",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Browser-native peer-assisted AI distribution, local/split inference, and verifiable bounded adaptation",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "workspaces": [
+    "packages/protocol",
+    "packages/storage",
+    "packages/transport",
+    "packages/tracker",
+    "apps/demo"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "vitest run",
+    "spec:check": "allium check specs && allium analyse specs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^5.1.2"
+  }
+}

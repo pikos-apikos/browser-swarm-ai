@@ -1,0 +1,16 @@
+{
+  "name": "@browser-swarm-ai/storage",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Quota-checked OPFS/IndexedDB content-addressed chunk cache",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}

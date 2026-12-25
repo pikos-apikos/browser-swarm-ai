@@ -1,0 +1,16 @@
+{
+  "name": "@browser-swarm-ai/tracker",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Minimal WebSocket signaling and swarm tracker server",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}

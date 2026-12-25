@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+*.tsbuildinfo
+
+# Test and coverage artifacts
+coverage/
+test-results/
+playwright-report/
+
+# Local environment and worktrees
+.env
+.env.*
+.worktrees/
+factory/
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
