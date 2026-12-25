@@ -1,0 +1,376 @@
+-- allium: 3
+
+-- Phase 2: Privacy-preserving bucketed capability tiers, active-tab role
+-- assignment, Mode A remote inference directory with heartbeat TTL expiry,
+-- Mode D cooperative seeding, Mode E active-tab worker contribution, bounded
+-- remote inference RPC with failover/local fallback, and content-addressed
+-- adapter manifest verification (zero tokenomics).
+
+config {
+    heartbeat_ttl_ms: Integer = 30000
+    max_infer_prompt_bytes: Integer = 16384
+    max_infer_response_bytes: Integer = 65536
+    max_infer_timeout_ms: Integer = 30000
+    sha256_hex_length: Integer = 64
+    max_adapter_rank: Integer = 256
+    max_adapter_bytes: Integer = 67108864
+}
+
+enum TabVisibility {
+    visible
+    hidden
+}
+
+enum RuntimeBackend {
+    webgpu
+    wasm_fallback
+}
+
+enum DirectoryEntryState {
+    active
+    expired
+    withdrawn
+}
+
+enum InferenceRequestState {
+    pending
+    streaming
+    completed
+    failed_over_local
+    rejected
+    timed_out
+}
+
+enum AdapterVerificationState {
+    pending
+    verified
+    rejected
+}
+
+actor SwarmParticipant {
+    identified_by: WorkerNode
+}
+
+entity WorkerNode {
+    peer_id: String
+    exposes_raw_gpu_name: Boolean
+    exposes_exact_bytes: Boolean
+    has_webgpu: Boolean
+    has_wasm: Boolean
+    has_sufficient_ram: Boolean
+    has_sufficient_gpu_buffer: Boolean
+    has_sufficient_storage: Boolean
+    accept_seeding: Boolean
+    accept_inference: Boolean
+    tab_visibility: TabVisibility
+    selected_backend: RuntimeBackend
+
+    role_client_only: Boolean
+    role_chunk_seeder: Boolean
+    role_full_worker: Boolean
+
+    entries: DirectoryEntry with worker = this
+    requests: RemoteInferenceSession with assigned_worker = this
+    adapters: VerifiedAdapterManifest with owner = this
+
+    invariant NoRawFingerprintLeaked {
+        not exposes_raw_gpu_name and not exposes_exact_bytes
+    }
+
+    invariant FullWorkerRequiresVisibleTabAndConsent {
+        not role_full_worker or (
+            tab_visibility = visible
+            and accept_inference
+            and has_sufficient_ram
+            and ((has_webgpu and has_sufficient_gpu_buffer) or has_wasm)
+        )
+    }
+
+    invariant ChunkSeederRequiresConsentAndStorage {
+        not role_chunk_seeder or (
+            accept_seeding and has_sufficient_storage
+        )
+    }
+
+    invariant BackendFallbackWhenWebGpuMissing {
+        has_webgpu or selected_backend = wasm_fallback
+    }
+}
+
+entity DirectoryEntry {
+    worker: WorkerNode
+    model_id: String
+    model_digest_length: Integer
+    advertises_mode_a: Boolean
+    advertises_mode_d: Boolean
+    advertises_mode_e: Boolean
+    last_heartbeat_age_ms: Integer
+    state: DirectoryEntryState
+
+    invariant ActiveDirectoryEntryFreshAndValid {
+        state != active or (
+            last_heartbeat_age_ms <= config.heartbeat_ttl_ms
+            and model_digest_length = config.sha256_hex_length
+            and (not advertises_mode_a or worker.role_full_worker)
+            and (not advertises_mode_e or worker.role_full_worker)
+            and (not advertises_mode_d or worker.role_chunk_seeder)
+        )
+    }
+}
+
+entity RemoteInferenceSession {
+    assigned_worker: WorkerNode
+    request_id: String
+    prompt_bytes: Integer
+    response_bytes: Integer
+    elapsed_ms: Integer
+    response_digest_valid: Boolean
+    has_local_fallback: Boolean
+    state: InferenceRequestState
+
+    invariant CompletedResponseBoundedAndVerified {
+        state != completed or (
+            prompt_bytes >= 1
+            and prompt_bytes <= config.max_infer_prompt_bytes
+            and response_bytes >= 1
+            and response_bytes <= config.max_infer_response_bytes
+            and elapsed_ms <= config.max_infer_timeout_ms
+            and response_digest_valid
+        )
+    }
+}
+
+entity VerifiedAdapterManifest {
+    owner: WorkerNode
+    adapter_id: String
+    base_model_digest_length: Integer
+    matches_loaded_base_digest: Boolean
+    adapter_sha256_length: Integer
+    bytes_digest_matches: Boolean
+    adapter_size_bytes: Integer
+    rank: Integer
+    has_valid_shape_bounds: Boolean
+    has_verifier_receipt_digest: Boolean
+    verifier_receipt_digest_valid: Boolean
+    has_tokenomics_fields: Boolean
+    state: AdapterVerificationState
+
+    invariant VerifiedAdapterStrictContract {
+        state != verified or (
+            not has_tokenomics_fields
+            and adapter_id != ""
+            and base_model_digest_length = config.sha256_hex_length
+            and matches_loaded_base_digest
+            and adapter_sha256_length = config.sha256_hex_length
+            and bytes_digest_matches
+            and adapter_size_bytes >= 1
+            and adapter_size_bytes <= config.max_adapter_bytes
+            and rank >= 1
+            and rank <= config.max_adapter_rank
+            and has_valid_shape_bounds
+            and (not has_verifier_receipt_digest or verifier_receipt_digest_valid)
+        )
+    }
+}
+
+surface Phase2CapabilityAndRuntimeBoundary {
+    facing node: SwarmParticipant
+
+    exposes:
+        node.peer_id
+        node.tab_visibility
+        node.selected_backend
+        node.role_client_only
+        node.role_chunk_seeder
+        node.role_full_worker
+
+    provides:
+        BackendSelectionRequested(node)
+        ModeDSeedingEvaluated(node)
+        ModeEWorkerEvaluated(node)
+        TabHiddenEvent(node)
+        for entry in node.entries:
+            DirectoryPublishRequested(entry)
+            DirectoryHeartbeatChecked(entry)
+            DirectoryWithdrawRequested(entry)
+        for req in node.requests:
+            InferenceDispatched(req)
+            InferenceCompleted(req)
+            InferenceTimeoutTriggered(req)
+            WorkerDisconnectedDuringInference(req)
+        for adapter in node.adapters:
+            AdapterVerificationRequested(adapter)
+}
+
+rule SelectWebGpuBackend {
+    when: BackendSelectionRequested(node)
+    requires: not node.exposes_raw_gpu_name
+    requires: not node.exposes_exact_bytes
+    requires: node.has_webgpu
+    ensures: node.selected_backend = webgpu
+}
+
+rule FallbackToWasmBackend {
+    when: BackendSelectionRequested(node)
+    requires: not node.exposes_raw_gpu_name
+    requires: not node.exposes_exact_bytes
+    requires: not node.has_webgpu
+    requires: node.has_wasm
+    ensures: node.selected_backend = wasm_fallback
+}
+
+rule EnableModeDChunkSeeder {
+    when: ModeDSeedingEvaluated(node)
+    requires: not node.exposes_raw_gpu_name
+    requires: not node.exposes_exact_bytes
+    requires: node.accept_seeding
+    requires: node.has_sufficient_storage
+    ensures: node.role_chunk_seeder = true
+    ensures: node.role_client_only = false
+}
+
+rule EnableModeEFullWorker {
+    when: ModeEWorkerEvaluated(node)
+    requires: not node.exposes_raw_gpu_name
+    requires: not node.exposes_exact_bytes
+    requires: node.tab_visibility = visible
+    requires: node.accept_inference
+    requires: node.has_sufficient_ram
+    requires: (node.has_webgpu and node.has_sufficient_gpu_buffer) or node.has_wasm
+    ensures: node.role_full_worker = true
+    ensures: node.role_client_only = false
+}
+
+rule DemoteFullWorkerWhenTabHidden {
+    when: TabHiddenEvent(node)
+    requires: node.tab_visibility = hidden
+    requires: node.role_full_worker
+    ensures: node.role_full_worker = false
+}
+
+rule PublishDirectoryEntry {
+    when: DirectoryPublishRequested(entry)
+    requires: entry.state != active
+    requires: entry.model_id != ""
+    requires: entry.model_digest_length = config.sha256_hex_length
+    requires: entry.last_heartbeat_age_ms <= config.heartbeat_ttl_ms
+    requires: not entry.advertises_mode_a or entry.worker.role_full_worker
+    requires: not entry.advertises_mode_e or entry.worker.role_full_worker
+    requires: not entry.advertises_mode_d or entry.worker.role_chunk_seeder
+    ensures: entry.state = active
+}
+
+rule ExpireStaleDirectoryEntry {
+    when: DirectoryHeartbeatChecked(entry)
+    requires: entry.state = active
+    requires: entry.last_heartbeat_age_ms > config.heartbeat_ttl_ms
+    ensures: entry.state = expired
+}
+
+rule WithdrawDirectoryEntry {
+    when: DirectoryWithdrawRequested(entry)
+    requires: entry.state = active
+    ensures: entry.state = withdrawn
+}
+
+rule AdmitBoundedInferenceRequest {
+    when: InferenceDispatched(req)
+    requires: req.state = pending
+    requires: req.request_id != ""
+    requires: req.assigned_worker.role_full_worker
+    requires: req.assigned_worker.tab_visibility = visible
+    requires: req.prompt_bytes >= 1
+    requires: req.prompt_bytes <= config.max_infer_prompt_bytes
+    ensures: req.state = streaming
+}
+
+rule RejectOversizedOrIneligibleInferenceRequest {
+    when: InferenceDispatched(req)
+    requires: req.state = pending
+    requires: req.request_id = ""
+        or not req.assigned_worker.role_full_worker
+        or req.assigned_worker.tab_visibility != visible
+        or req.prompt_bytes < 1
+        or req.prompt_bytes > config.max_infer_prompt_bytes
+    ensures: req.state = rejected
+}
+
+rule CompleteVerifiedInference {
+    when: InferenceCompleted(req)
+    requires: req.state = streaming
+    requires: req.prompt_bytes >= 1
+    requires: req.prompt_bytes <= config.max_infer_prompt_bytes
+    requires: req.response_bytes >= 1
+    requires: req.response_bytes <= config.max_infer_response_bytes
+    requires: req.elapsed_ms <= config.max_infer_timeout_ms
+    requires: req.response_digest_valid
+    ensures: req.state = completed
+}
+
+rule RejectUnverifiedOrOversizedInferenceResponse {
+    when: InferenceCompleted(req)
+    requires: req.state = streaming
+    requires: req.response_bytes < 1
+        or req.response_bytes > config.max_infer_response_bytes
+        or req.elapsed_ms > config.max_infer_timeout_ms
+        or not req.response_digest_valid
+    ensures: req.state = rejected
+}
+
+rule TimeoutInferenceRequest {
+    when: InferenceTimeoutTriggered(req)
+    requires: req.state = streaming
+    requires: req.elapsed_ms > config.max_infer_timeout_ms
+    ensures: req.state = timed_out
+}
+
+rule FailoverToLocalInferenceOnWorkerDisconnect {
+    when: WorkerDisconnectedDuringInference(req)
+    requires: req.state = streaming
+    requires: req.has_local_fallback
+    ensures: req.state = failed_over_local
+}
+
+rule RejectOnWorkerDisconnectWithoutFallback {
+    when: WorkerDisconnectedDuringInference(req)
+    requires: req.state = streaming
+    requires: not req.has_local_fallback
+    ensures: req.state = rejected
+}
+
+rule VerifyAdapterManifest {
+    when: AdapterVerificationRequested(adapter)
+    requires: adapter.state = pending
+    requires: adapter.owner.has_webgpu or adapter.owner.has_wasm
+    requires: not adapter.has_tokenomics_fields
+    requires: adapter.adapter_id != ""
+    requires: adapter.base_model_digest_length = config.sha256_hex_length
+    requires: adapter.matches_loaded_base_digest
+    requires: adapter.adapter_sha256_length = config.sha256_hex_length
+    requires: adapter.bytes_digest_matches
+    requires: adapter.adapter_size_bytes >= 1
+    requires: adapter.adapter_size_bytes <= config.max_adapter_bytes
+    requires: adapter.rank >= 1
+    requires: adapter.rank <= config.max_adapter_rank
+    requires: adapter.has_valid_shape_bounds
+    requires: not adapter.has_verifier_receipt_digest or adapter.verifier_receipt_digest_valid
+    ensures: adapter.state = verified
+}
+
+rule RejectInvalidAdapterManifest {
+    when: AdapterVerificationRequested(adapter)
+    requires: adapter.state = pending
+    requires: adapter.has_tokenomics_fields
+        or adapter.adapter_id = ""
+        or adapter.base_model_digest_length != config.sha256_hex_length
+        or not adapter.matches_loaded_base_digest
+        or adapter.adapter_sha256_length != config.sha256_hex_length
+        or not adapter.bytes_digest_matches
+        or adapter.adapter_size_bytes < 1
+        or adapter.adapter_size_bytes > config.max_adapter_bytes
+        or adapter.rank < 1
+        or adapter.rank > config.max_adapter_rank
+        or not adapter.has_valid_shape_bounds
+        or (adapter.has_verifier_receipt_digest and not adapter.verifier_receipt_digest_valid)
+    ensures: adapter.state = rejected
+}

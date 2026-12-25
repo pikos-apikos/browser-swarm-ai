@@ -13,4 +13,9 @@ export const SHA256_HEX_LENGTH = 64;
 export const MAX_IDENTIFIER_LENGTH = 128;
 export const MAX_ADAPTER_RANK = 256;
 
+export const DEFAULT_DIRECTORY_HEARTBEAT_TTL_MS = 30_000;
+export const MAX_INFER_PROMPT_BYTES = 16_384;
+export const MAX_INFER_RESPONSE_BYTES = 65_536;
+export const DEFAULT_INFER_TIMEOUT_MS = 30_000;
+
 export const MANIFEST_VERSION_1 = "1" as const;

@@ -1,4 +1,10 @@
-import type { ArtifactManifestV1, PeerRole } from "@browser-swarm-ai/protocol";
+import {
+  DEFAULT_INFER_TIMEOUT_MS,
+  MAX_INFER_RESPONSE_BYTES,
+  type ArtifactManifestV1,
+  type BucketedCapabilities,
+  type PeerRole,
+} from "@browser-swarm-ai/protocol";
 import { artifactStorageId, type ChunkStore } from "@browser-swarm-ai/storage";
 import {
   FrameType,
@@ -6,6 +12,21 @@ import {
   decodeFrame,
   encodeFrame,
 } from "./framing.js";
+import {
+  decodeInferChunkPayload,
+  decodeInferCompletePayload,
+  decodeInferErrorPayload,
+  decodeInferRequestPayload,
+  encodeInferChunkFrame,
+  encodeInferCompleteFrame,
+  encodeInferErrorFrame,
+  encodeInferRequestFrame,
+  verifyInferenceResponseIntegrity,
+  type InferHandlerResult,
+  type InferRequestPayload,
+  type LocalFallbackInferenceResult,
+  type RemoteInferenceResult,
+} from "./inference-rpc.js";
 import { MultiChannelPacer, type DataChannelLike } from "./pacer.js";
 import {
   downloadVerifiedArtifact,
@@ -15,6 +36,27 @@ import {
   type PeerChunkSource,
   type SwarmDownloadResult,
 } from "./scheduler.js";
+
+export type DirectoryMode = "mode-a" | "mode-d" | "mode-e";
+
+export interface DirectoryModelAnnouncement {
+  readonly modelId: string;
+  readonly version: string;
+  readonly modelDigest: string;
+  readonly modes: readonly DirectoryMode[];
+}
+
+export interface DirectoryEntry {
+  readonly peerId: string;
+  readonly roomId: string;
+  readonly modelId: string;
+  readonly version: string;
+  readonly modelDigest: string;
+  readonly roles: readonly PeerRole[];
+  readonly modes: readonly DirectoryMode[];
+  readonly capabilities: BucketedCapabilities;
+  readonly lastHeartbeatAt: number;
+}
 
 interface TrackerPeerSummary {
   readonly peerId: string;
@@ -52,6 +94,10 @@ type TrackerServerMsg =
       readonly fromPeerId: string;
       readonly payload: TrackerSignalPayload;
     }
+  | {
+      readonly type: "directory_list";
+      readonly entries: readonly DirectoryEntry[];
+    }
   | { readonly type: "error"; readonly code: string; readonly message: string };
 
 export interface WebRtcSwarmClientOptions {
@@ -63,14 +109,31 @@ export interface WebRtcSwarmClientOptions {
   readonly channelCount?: number;
   readonly iceServers?: readonly RTCIceServer[];
   readonly requestTimeoutMs?: number;
+  readonly inferenceTimeoutMs?: number;
+  readonly inferenceHandler?: (
+    req: InferRequestPayload,
+  ) => Promise<InferHandlerResult>;
+  readonly isWorkerActive?: () => boolean;
   readonly onPeerConnected?: (peerId: string) => void;
   readonly onPeerDisconnected?: (peerId: string, reason: string) => void;
   readonly onLog?: (message: string) => void;
 }
 
+interface PendingInferCall {
+  readonly requestId: string;
+  readonly modelId: string;
+  readonly chunks: string[];
+  totalStreamedBytes: number;
+  readonly onChunk?: (delta: string, seq: number) => void;
+  readonly resolve: (res: Extract<RemoteInferenceResult, { mode: "remote-worker" }>) => void;
+  readonly reject: (err: Error) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
 interface RemotePeerSession extends PeerChunkSource {
   readonly pc: RTCPeerConnection;
   readonly pacer: MultiChannelPacer;
+  readonly roles: Set<PeerRole>;
   readonly availableChunks: Set<number>;
   readonly pendingRequests: Map<
     number,
@@ -80,6 +143,7 @@ interface RemotePeerSession extends PeerChunkSource {
       timer: ReturnType<typeof setTimeout>;
     }
   >;
+  readonly pendingInferences: Map<string, PendingInferCall>;
   readonly readyPromise: Promise<void>;
   markReady: () => void;
   rejectPendingRequests: (reason: string) => void;
@@ -95,23 +159,35 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 /**
  * Browser WebRTC `RTCDataChannel` swarm client with multi-channel SCTP pacing,
- * WebSocket tracker signaling, verified seeding, and fail-closed leeching.
+ * WebSocket tracker signaling, Mode A remote inference directory & RPC,
+ * Mode D verified seeding, Mode E active-tab worker serving, and fail-closed leeching.
  */
 export class WebRtcSwarmClient {
   private readonly options: WebRtcSwarmClientOptions;
   private readonly artId: string;
   private readonly channelCount: number;
   private readonly requestTimeoutMs: number;
+  private readonly inferenceTimeoutMs: number;
   private readonly peers = new Map<string, RemotePeerSession>();
+  private readonly pendingDirectoryQueries: Array<{
+    resolve: (entries: readonly DirectoryEntry[]) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
   private ws: WebSocket | null = null;
   private localPeerId: string | null = null;
   private corruptChunkOnceIndex: number | null = null;
+  private inferSeqCounter = 0;
 
   public constructor(options: WebRtcSwarmClientOptions) {
     this.options = options;
     this.artId = artifactStorageId(options.manifest);
     this.channelCount = Math.max(1, Math.min(options.channelCount ?? 2, 4));
     this.requestTimeoutMs = Math.max(1_000, options.requestTimeoutMs ?? 10_000);
+    this.inferenceTimeoutMs = Math.max(
+      500,
+      options.inferenceTimeoutMs ?? DEFAULT_INFER_TIMEOUT_MS,
+    );
   }
 
   public getPeerId(): string | null {
@@ -163,6 +239,10 @@ export class WebRtcSwarmClient {
       });
 
       ws.addEventListener("close", () => {
+        for (const q of this.pendingDirectoryQueries.splice(0)) {
+          clearTimeout(q.timer);
+          q.reject(new Error("tracker connection closed"));
+        }
         failConnect("WebSocket tracker closed before welcome");
       });
 
@@ -201,6 +281,63 @@ export class WebRtcSwarmClient {
     });
   }
 
+  public publishDirectory(params: {
+    readonly capabilities: BucketedCapabilities;
+    readonly roles: readonly PeerRole[];
+    readonly models: readonly DirectoryModelAnnouncement[];
+  }): void {
+    this.sendTracker({
+      type: "directory_publish",
+      roomId: this.options.roomId,
+      roles: params.roles,
+      capabilities: params.capabilities,
+      models: params.models,
+    });
+  }
+
+  public sendDirectoryHeartbeat(): void {
+    this.sendTracker({ type: "directory_heartbeat" });
+  }
+
+  public withdrawDirectory(modelId?: string): void {
+    this.sendTracker({
+      type: "directory_withdraw",
+      ...(modelId !== undefined ? { modelId } : {}),
+    });
+  }
+
+  public async queryDirectory(
+    filter: {
+      readonly modelId?: string;
+      readonly role?: PeerRole;
+      readonly mode?: DirectoryMode;
+    } = {},
+    timeoutMs = 5_000,
+  ): Promise<readonly DirectoryEntry[]> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error("cannot query directory before connecting to tracker");
+    }
+    return new Promise<readonly DirectoryEntry[]>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.pendingDirectoryQueries.findIndex(
+          (q) => q.timer === timer,
+        );
+        if (idx !== -1) {
+          this.pendingDirectoryQueries.splice(idx, 1);
+        }
+        reject(new Error("directory_query timed out"));
+      }, timeoutMs);
+
+      this.pendingDirectoryQueries.push({ resolve, reject, timer });
+      this.sendTracker({
+        type: "directory_query",
+        ...(filter.modelId !== undefined ? { modelId: filter.modelId } : {}),
+        ...(filter.role !== undefined ? { role: filter.role } : {}),
+        ...(filter.mode !== undefined ? { mode: filter.mode } : {}),
+      });
+    });
+  }
+
   public async waitForPeers(minPeers = 1, timeoutMs = 10_000): Promise<string[]> {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
@@ -213,12 +350,14 @@ export class WebRtcSwarmClient {
     return this.getConnectedPeerIds();
   }
 
-  public async downloadArtifact(params: {
-    readonly fallbackFetchChunk?: (chunkIndex: number) => Promise<Uint8Array>;
-    readonly onChunkVerified?: (event: ChunkVerifiedEvent) => void;
-    readonly onCorruptChunkRejected?: (event: CorruptChunkEvent) => void;
-    readonly onFallbackModeChange?: (mode: FallbackMode) => void;
-  } = {}): Promise<SwarmDownloadResult> {
+  public async downloadArtifact(
+    params: {
+      readonly fallbackFetchChunk?: (chunkIndex: number) => Promise<Uint8Array>;
+      readonly onChunkVerified?: (event: ChunkVerifiedEvent) => void;
+      readonly onCorruptChunkRejected?: (event: CorruptChunkEvent) => void;
+      readonly onFallbackModeChange?: (mode: FallbackMode) => void;
+    } = {},
+  ): Promise<SwarmDownloadResult> {
     return downloadVerifiedArtifact({
       manifest: this.options.manifest,
       store: this.options.store,
@@ -238,18 +377,133 @@ export class WebRtcSwarmClient {
     });
   }
 
+  /**
+   * Executes a bounded Mode A remote inference request over an open WebRTC
+   * DataChannel to a `full-worker` peer, verifying response SHA-256 integrity
+   * and gracefully failing over to `localFallback` if the worker disconnects,
+   * becomes hidden, errors, or times out.
+   */
+  public async requestRemoteInference(params: {
+    readonly peerId?: string;
+    readonly modelId: string;
+    readonly prompt: string;
+    readonly maxTokens?: number;
+    readonly timeoutMs?: number;
+    readonly onChunk?: (delta: string, seq: number) => void;
+    readonly localFallback?: (
+      prompt: string,
+    ) => Promise<LocalFallbackInferenceResult>;
+  }): Promise<RemoteInferenceResult> {
+    this.inferSeqCounter += 1;
+    const requestId = `req-${Date.now().toString(36)}-${this.inferSeqCounter}`;
+
+    const tryFallback = async (reason: string): Promise<RemoteInferenceResult> => {
+      if (!params.localFallback) {
+        throw new Error(`remote inference failed (${reason}) and no localFallback provided`);
+      }
+      const fb = await params.localFallback(params.prompt);
+      return {
+        mode: "local-fallback",
+        requestId,
+        modelId: params.modelId,
+        backend: fb.backend ?? "wasm-fallback",
+        outputText: fb.outputText,
+        responseSha256: fb.responseSha256,
+        failoverReason: reason,
+      };
+    };
+
+    const target = this.selectWorkerSession(params.peerId);
+    if (!target) {
+      return tryFallback("no open full-worker peer available");
+    }
+
+    let frame: Uint8Array;
+    try {
+      frame = encodeInferRequestFrame({
+        requestId,
+        modelId: params.modelId,
+        prompt: params.prompt,
+        ...(params.maxTokens !== undefined ? { maxTokens: params.maxTokens } : {}),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`invalid remote inference request: ${msg}`);
+    }
+
+    const effectiveTimeout = Math.max(
+      500,
+      params.timeoutMs ?? this.inferenceTimeoutMs,
+    );
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const responsePromise = new Promise<
+      Extract<RemoteInferenceResult, { mode: "remote-worker" }>
+    >((resolve, reject) => {
+      timer = setTimeout(() => {
+        target.pendingInferences.delete(requestId);
+        reject(new Error(`remote inference request ${requestId} timed out`));
+      }, effectiveTimeout);
+
+      target.pendingInferences.set(requestId, {
+        requestId,
+        modelId: params.modelId,
+        chunks: [],
+        totalStreamedBytes: 0,
+        ...(params.onChunk ? { onChunk: params.onChunk } : {}),
+        resolve,
+        reject,
+        timer,
+      });
+    });
+    // Prevent unhandled rejection if channel closes while sendFrame awaits backpressure
+    responsePromise.catch(() => {});
+
+    try {
+      await target.pacer.sendFrame(frame);
+      return await responsePromise;
+    } catch (err) {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      target.pendingInferences.delete(requestId);
+      const reason = err instanceof Error ? err.message : String(err);
+      return tryFallback(reason);
+    }
+  }
+
   public close(): void {
+    for (const q of this.pendingDirectoryQueries.splice(0)) {
+      clearTimeout(q.timer);
+      q.reject(new Error("client closed"));
+    }
     for (const peer of Array.from(this.peers.values())) {
       peer.disconnect("client closed");
     }
     this.peers.clear();
     if (this.ws) {
       if (this.ws.readyState === WebSocket.OPEN) {
+        this.sendTracker({ type: "directory_withdraw" });
         this.sendTracker({ type: "leave", roomId: this.options.roomId });
       }
       this.ws.close();
       this.ws = null;
     }
+  }
+
+  private selectWorkerSession(
+    preferredPeerId?: string,
+  ): RemotePeerSession | null {
+    if (preferredPeerId) {
+      const exact = this.peers.get(preferredPeerId);
+      return exact && exact.isOpen() ? exact : null;
+    }
+    for (const session of this.peers.values()) {
+      if (session.isOpen() && session.roles.has("full-worker")) {
+        return session;
+      }
+    }
+    return null;
   }
 
   private sendTracker(msg: Record<string, unknown>): void {
@@ -259,6 +513,15 @@ export class WebRtcSwarmClient {
   }
 
   private async handleTrackerMessage(msg: TrackerServerMsg): Promise<void> {
+    if (msg.type === "directory_list") {
+      const waiter = this.pendingDirectoryQueries.shift();
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(msg.entries);
+      }
+      return;
+    }
+
     if (msg.type === "peers") {
       for (const summary of msg.peers) {
         await this.ensurePeerConnection(summary);
@@ -283,7 +546,7 @@ export class WebRtcSwarmClient {
     if (msg.type === "signal") {
       let session = this.peers.get(msg.fromPeerId);
       if (!session) {
-        session = this.createPeerSession(msg.fromPeerId, []);
+        session = this.createPeerSession(msg.fromPeerId, [], []);
       }
 
       if (msg.payload.kind === "offer") {
@@ -322,8 +585,15 @@ export class WebRtcSwarmClient {
     }
     let session = this.peers.get(summary.peerId);
     if (!session) {
-      session = this.createPeerSession(summary.peerId, summary.hasChunks);
+      session = this.createPeerSession(
+        summary.peerId,
+        summary.roles,
+        summary.hasChunks,
+      );
     } else {
+      for (const role of summary.roles) {
+        session.roles.add(role);
+      }
       for (const idx of summary.hasChunks) {
         session.availableChunks.add(idx);
       }
@@ -352,12 +622,14 @@ export class WebRtcSwarmClient {
 
   private createPeerSession(
     peerId: string,
+    roles: readonly PeerRole[],
     hasChunks: readonly number[],
   ): RemotePeerSession {
     const pc = new RTCPeerConnection({
       iceServers: this.options.iceServers ? [...this.options.iceServers] : [],
     });
     const pacer = new MultiChannelPacer();
+    const roleSet = new Set<PeerRole>(roles);
     const availableChunks = new Set<number>(hasChunks);
     const pendingRequests = new Map<
       number,
@@ -367,6 +639,7 @@ export class WebRtcSwarmClient {
         timer: ReturnType<typeof setTimeout>;
       }
     >();
+    const pendingInferences = new Map<string, PendingInferCall>();
 
     let markReady = () => {};
     const readyPromise = new Promise<void>((resolve) => {
@@ -379,14 +652,21 @@ export class WebRtcSwarmClient {
         pendingRequests.delete(idx);
         req.reject(new Error(`peer ${peerId} disconnected: ${reason}`));
       }
+      for (const [reqId, inf] of Array.from(pendingInferences.entries())) {
+        clearTimeout(inf.timer);
+        pendingInferences.delete(reqId);
+        inf.reject(new Error(`worker ${peerId} disconnected: ${reason}`));
+      }
     };
 
     const session: RemotePeerSession = {
       peerId,
       pc,
       pacer,
+      roles: roleSet,
       availableChunks,
       pendingRequests,
+      pendingInferences,
       readyPromise,
       markReady,
       rejectPendingRequests,
@@ -408,7 +688,6 @@ export class WebRtcSwarmClient {
           }, this.requestTimeoutMs);
           pendingRequests.set(chunkIndex, { resolve, reject, timer });
         });
-        // Prevent unhandled rejection if the channel closes while sendFrame awaits backpressure
         responsePromise.catch(() => {});
         try {
           await pacer.sendFrame(frame);
@@ -579,6 +858,175 @@ export class WebRtcSwarmClient {
         session.pendingRequests.delete(frame.chunkIndex);
         pending.reject(new Error(`peer does not have chunk ${frame.chunkIndex}`));
       }
+      return;
+    }
+
+    if (frame.type === FrameType.INFER_REQUEST) {
+      await this.handleIncomingInferRequest(session, frame.payload);
+      return;
+    }
+
+    if (frame.type === FrameType.INFER_CHUNK) {
+      let chunkPayload;
+      try {
+        chunkPayload = decodeInferChunkPayload(frame.payload);
+      } catch {
+        session.disconnect("malformed INFER_CHUNK frame");
+        return;
+      }
+      const pending = session.pendingInferences.get(chunkPayload.requestId);
+      if (!pending) {
+        return;
+      }
+      const deltaBytes = new TextEncoder().encode(chunkPayload.delta).byteLength;
+      pending.totalStreamedBytes += deltaBytes;
+      if (pending.totalStreamedBytes > MAX_INFER_RESPONSE_BYTES) {
+        clearTimeout(pending.timer);
+        session.pendingInferences.delete(chunkPayload.requestId);
+        pending.reject(new Error("remote inference stream exceeded response cap"));
+        return;
+      }
+      pending.chunks.push(chunkPayload.delta);
+      pending.onChunk?.(chunkPayload.delta, chunkPayload.seq);
+      return;
+    }
+
+    if (frame.type === FrameType.INFER_COMPLETE) {
+      let completePayload;
+      try {
+        completePayload = decodeInferCompletePayload(frame.payload);
+      } catch {
+        session.disconnect("malformed INFER_COMPLETE frame");
+        return;
+      }
+      const pending = session.pendingInferences.get(completePayload.requestId);
+      if (!pending) {
+        return;
+      }
+      clearTimeout(pending.timer);
+      session.pendingInferences.delete(completePayload.requestId);
+
+      const integrity = await verifyInferenceResponseIntegrity(
+        completePayload,
+        pending.chunks.length > 0 ? pending.chunks : undefined,
+      );
+      if (!integrity.ok) {
+        pending.reject(
+          new Error(`remote inference integrity check failed: ${integrity.reason}`),
+        );
+        return;
+      }
+
+      pending.resolve({
+        mode: "remote-worker",
+        workerPeerId: session.peerId,
+        requestId: completePayload.requestId,
+        modelId: completePayload.modelId,
+        modelDigest: completePayload.modelDigest,
+        backend: completePayload.backend,
+        outputText: completePayload.outputText,
+        responseSha256: completePayload.responseSha256,
+        elapsedMs: completePayload.elapsedMs,
+        verifiedIntegrity: true,
+      });
+      return;
+    }
+
+    if (frame.type === FrameType.INFER_ERROR) {
+      let errorPayload;
+      try {
+        errorPayload = decodeInferErrorPayload(frame.payload);
+      } catch {
+        session.disconnect("malformed INFER_ERROR frame");
+        return;
+      }
+      const pending = session.pendingInferences.get(errorPayload.requestId);
+      if (!pending) {
+        return;
+      }
+      clearTimeout(pending.timer);
+      session.pendingInferences.delete(errorPayload.requestId);
+      pending.reject(
+        new Error(`worker error [${errorPayload.code}]: ${errorPayload.message}`),
+      );
+    }
+  }
+
+  private async handleIncomingInferRequest(
+    session: RemotePeerSession,
+    rawPayload: Uint8Array,
+  ): Promise<void> {
+    let req: InferRequestPayload;
+    try {
+      req = decodeInferRequestPayload(rawPayload);
+    } catch {
+      session.disconnect("malformed INFER_REQUEST frame");
+      return;
+    }
+
+    const sendErr = async (
+      code:
+        | "WORKER_INACTIVE"
+        | "MODEL_NOT_LOADED"
+        | "EXECUTION_ERROR",
+      message: string,
+    ) => {
+      try {
+        await session.pacer.sendFrame(
+          encodeInferErrorFrame({
+            requestId: req.requestId,
+            code,
+            message,
+          }),
+        );
+      } catch {
+        // Peer disconnected while sending error
+      }
+    };
+
+    if (!this.options.inferenceHandler) {
+      await sendErr("WORKER_INACTIVE", "peer is not configured as a full-worker");
+      return;
+    }
+    if (this.options.isWorkerActive && !this.options.isWorkerActive()) {
+      await sendErr(
+        "WORKER_INACTIVE",
+        "worker tab is hidden or inactive and cannot serve Mode A inference",
+      );
+      return;
+    }
+
+    try {
+      const result = await this.options.inferenceHandler(req);
+      const chunks =
+        result.chunks && result.chunks.length > 0
+          ? result.chunks
+          : [result.outputText];
+
+      for (let seq = 0; seq < chunks.length; seq += 1) {
+        await session.pacer.sendFrame(
+          encodeInferChunkFrame({
+            requestId: req.requestId,
+            seq,
+            delta: chunks[seq]!,
+          }),
+        );
+      }
+
+      await session.pacer.sendFrame(
+        encodeInferCompleteFrame({
+          requestId: req.requestId,
+          modelId: result.modelId,
+          modelDigest: result.modelDigest,
+          backend: result.backend,
+          outputText: result.outputText,
+          responseSha256: result.responseSha256,
+          elapsedMs: result.elapsedMs,
+        }),
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await sendErr("EXECUTION_ERROR", msg.slice(0, 256));
     }
   }
 }

@@ -1,6 +1,9 @@
 export {
   parseClientMessage,
   type ClientMessage,
+  type DirectoryEntrySummary,
+  type DirectoryExecutionMode,
+  type DirectoryModelAdvertisement,
   type ParseClientMessageResult,
   type PeerSummary,
   type ServerMessage,

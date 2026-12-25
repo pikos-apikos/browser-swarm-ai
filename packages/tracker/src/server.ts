@@ -1,9 +1,16 @@
 import { randomBytes } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
-import { MAX_CHUNK_SIZE_BYTES, type PeerRole } from "@browser-swarm-ai/protocol";
+import {
+  DEFAULT_DIRECTORY_HEARTBEAT_TTL_MS,
+  MAX_CHUNK_SIZE_BYTES,
+  type BucketedCapabilities,
+  type PeerRole,
+} from "@browser-swarm-ai/protocol";
 import {
   parseClientMessage,
+  type DirectoryEntrySummary,
+  type DirectoryExecutionMode,
   type PeerSummary,
   type ServerMessage,
   type TrackerErrorCode,
@@ -19,17 +26,32 @@ export interface TrackerServerOptions {
   readonly rateLimitWindowMs?: number;
   readonly rateLimitMaxMessages?: number;
   readonly heartbeatIntervalMs?: number;
+  readonly directoryTtlMs?: number;
+  readonly directorySweepIntervalMs?: number;
 }
 
 export interface TrackerStats {
   readonly connectedPeers: number;
   readonly activeRooms: number;
+  readonly directoryEntries: number;
 }
 
 export interface TrackerServer {
   start(): Promise<{ host: string; port: number; url: string }>;
   stop(): Promise<void>;
   getStats(): TrackerStats;
+}
+
+interface StoredDirectoryEntry {
+  readonly peerId: string;
+  readonly roomId: string;
+  readonly modelId: string;
+  readonly version: string;
+  readonly modelDigest: string;
+  readonly roles: readonly PeerRole[];
+  readonly modes: readonly DirectoryExecutionMode[];
+  readonly capabilities: BucketedCapabilities;
+  lastHeartbeatAt: number;
 }
 
 interface PeerConnection {
@@ -81,9 +103,10 @@ function sendError(
 }
 
 /**
- * Creates a minimal, hardened WebSocket signaling and swarm discovery server.
- * Never logs prompts or sensitive payloads; enforces strict frame bounds,
- * per-connection rate limiting, room/global caps, and dead-socket pruning.
+ * Creates a minimal, hardened WebSocket signaling, swarm discovery, and Mode A
+ * remote inference directory server. Never logs prompts or sensitive payloads;
+ * enforces strict frame bounds, per-connection rate limiting, room/global caps,
+ * heartbeat TTL expiry, and dead-socket pruning.
  */
 export function createTrackerServer(
   options: TrackerServerOptions = {},
@@ -100,12 +123,23 @@ export function createTrackerServer(
   const rateLimitWindowMs = Math.max(100, options.rateLimitWindowMs ?? 1_000);
   const rateLimitMaxMessages = Math.max(1, options.rateLimitMaxMessages ?? 40);
   const heartbeatIntervalMs = Math.max(1_000, options.heartbeatIntervalMs ?? 15_000);
+  const directoryTtlMs = Math.max(
+    50,
+    options.directoryTtlMs ?? DEFAULT_DIRECTORY_HEARTBEAT_TTL_MS,
+  );
+  const directorySweepIntervalMs = Math.max(
+    50,
+    options.directorySweepIntervalMs ?? Math.min(5_000, directoryTtlMs),
+  );
 
   let wss: WebSocketServer | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let directorySweepTimer: ReturnType<typeof setInterval> | null = null;
 
   const peers = new Map<string, PeerConnection>();
   const rooms = new Map<string, Set<string>>();
+  // peerId -> (modelId -> StoredDirectoryEntry)
+  const directoryByPeer = new Map<string, Map<string, StoredDirectoryEntry>>();
 
   function buildPeerSummary(conn: PeerConnection, roomId: string): PeerSummary {
     return {
@@ -113,6 +147,28 @@ export function createTrackerServer(
       roles: conn.rolesByRoom.get(roomId) ?? ["client-only"],
       hasChunks: conn.chunksByRoom.get(roomId) ?? [],
     };
+  }
+
+  function pruneExpiredDirectoryEntries(now: number): void {
+    for (const [peerId, modelsMap] of Array.from(directoryByPeer.entries())) {
+      for (const [modelId, entry] of Array.from(modelsMap.entries())) {
+        if (now - entry.lastHeartbeatAt > directoryTtlMs) {
+          modelsMap.delete(modelId);
+        }
+      }
+      if (modelsMap.size === 0) {
+        directoryByPeer.delete(peerId);
+      }
+    }
+  }
+
+  function countDirectoryEntries(now: number): number {
+    pruneExpiredDirectoryEntries(now);
+    let count = 0;
+    for (const modelsMap of directoryByPeer.values()) {
+      count += modelsMap.size;
+    }
+    return count;
   }
 
   function removePeerFromRoom(conn: PeerConnection, roomId: string): void {
@@ -145,6 +201,7 @@ export function createTrackerServer(
     for (const roomId of Array.from(conn.rooms)) {
       removePeerFromRoom(conn, roomId);
     }
+    directoryByPeer.delete(conn.peerId);
     peers.delete(conn.peerId);
   }
 
@@ -265,6 +322,89 @@ export function createTrackerServer(
 
     if (msg.type === "leave") {
       removePeerFromRoom(conn, msg.roomId);
+      return;
+    }
+
+    if (msg.type === "directory_publish") {
+      const now = Date.now();
+      const modelsMap = new Map<string, StoredDirectoryEntry>();
+      for (const model of msg.models) {
+        modelsMap.set(model.modelId, {
+          peerId: conn.peerId,
+          roomId: msg.roomId,
+          modelId: model.modelId,
+          version: model.version,
+          modelDigest: model.modelDigest,
+          roles: msg.roles,
+          modes: model.modes,
+          capabilities: msg.capabilities,
+          lastHeartbeatAt: now,
+        });
+      }
+      directoryByPeer.set(conn.peerId, modelsMap);
+      return;
+    }
+
+    if (msg.type === "directory_heartbeat") {
+      const now = Date.now();
+      const modelsMap = directoryByPeer.get(conn.peerId);
+      if (modelsMap) {
+        for (const entry of modelsMap.values()) {
+          entry.lastHeartbeatAt = now;
+        }
+      }
+      return;
+    }
+
+    if (msg.type === "directory_withdraw") {
+      if (msg.modelId === undefined) {
+        directoryByPeer.delete(conn.peerId);
+      } else {
+        const modelsMap = directoryByPeer.get(conn.peerId);
+        if (modelsMap) {
+          modelsMap.delete(msg.modelId);
+          if (modelsMap.size === 0) {
+            directoryByPeer.delete(conn.peerId);
+          }
+        }
+      }
+      return;
+    }
+
+    if (msg.type === "directory_query") {
+      const now = Date.now();
+      pruneExpiredDirectoryEntries(now);
+
+      const entries: DirectoryEntrySummary[] = [];
+      for (const modelsMap of directoryByPeer.values()) {
+        for (const entry of modelsMap.values()) {
+          if (msg.modelId !== undefined && entry.modelId !== msg.modelId) {
+            continue;
+          }
+          if (msg.role !== undefined && !entry.roles.includes(msg.role)) {
+            continue;
+          }
+          if (msg.mode !== undefined && !entry.modes.includes(msg.mode)) {
+            continue;
+          }
+          entries.push({
+            peerId: entry.peerId,
+            roomId: entry.roomId,
+            modelId: entry.modelId,
+            version: entry.version,
+            modelDigest: entry.modelDigest,
+            roles: entry.roles,
+            modes: entry.modes,
+            capabilities: entry.capabilities,
+            lastHeartbeatAt: entry.lastHeartbeatAt,
+          });
+        }
+      }
+
+      sendJson(conn.socket, {
+        type: "directory_list",
+        entries,
+      });
     }
   }
 
@@ -301,6 +441,11 @@ export function createTrackerServer(
           }, heartbeatIntervalMs);
           heartbeatTimer.unref();
 
+          directorySweepTimer = setInterval(() => {
+            pruneExpiredDirectoryEntries(Date.now());
+          }, directorySweepIntervalMs);
+          directorySweepTimer.unref();
+
           resolve({
             host: addr.address,
             port: addr.port,
@@ -335,11 +480,15 @@ export function createTrackerServer(
 
           socket.on("message", (data, isBinary) => {
             if (!checkRateLimit(conn, Date.now())) {
-              sendError(socket, "RATE_LIMITED", "message rate limit exceeded");
+              sendError(conn.socket, "RATE_LIMITED", "message rate limit exceeded");
               return;
             }
             if (isBinary) {
-              sendError(socket, "INVALID_MESSAGE", "binary signaling frames are not supported");
+              sendError(
+                conn.socket,
+                "INVALID_MESSAGE",
+                "binary signaling frames are not supported",
+              );
               return;
             }
             handleMessage(conn, data);
@@ -361,6 +510,10 @@ export function createTrackerServer(
         clearInterval(heartbeatTimer);
         heartbeatTimer = null;
       }
+      if (directorySweepTimer) {
+        clearInterval(directorySweepTimer);
+        directorySweepTimer = null;
+      }
       if (!wss) {
         return;
       }
@@ -371,6 +524,7 @@ export function createTrackerServer(
       }
       peers.clear();
       rooms.clear();
+      directoryByPeer.clear();
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
       });
@@ -380,6 +534,7 @@ export function createTrackerServer(
       return {
         connectedPeers: peers.size,
         activeRooms: rooms.size,
+        directoryEntries: countDirectoryEntries(Date.now()),
       };
     },
   };

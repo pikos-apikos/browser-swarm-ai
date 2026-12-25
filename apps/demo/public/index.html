@@ -3,14 +3,14 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Browser Swarm AI — Phase 1 WebRTC P2P Demo</title>
+    <title>Browser Swarm AI — Phase 1 &amp; Phase 2 WebRTC Swarm Demo</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <main class="container">
       <header>
-        <h1>Browser Swarm AI — Phase 1 P2P Demo</h1>
-        <p>64 KiB SCTP-paced WebRTC DataChannels + Web Crypto SHA-256 + Quota-Checked Cache</p>
+        <h1>Browser Swarm AI — WebRTC Swarm &amp; Mode A Directory Demo</h1>
+        <p>64 KiB SCTP-paced WebRTC DataChannels + Web Crypto SHA-256 + Quota-Checked Cache + Mode A/D/E Capability Runtime</p>
       </header>
 
       <section class="panel controls">
@@ -23,7 +23,7 @@
           <input id="room-id" type="text" />
         </label>
         <label>
-          Local Inference Prompt
+          Inference Prompt
           <input id="prompt-input" type="text" value="Explain decentralized browser AI" />
         </label>
         <div class="toggles">
@@ -34,6 +34,9 @@
           <button id="btn-seed" type="button">Start Seeder</button>
           <button id="btn-download" type="button">Start Swarm Download</button>
           <button id="btn-infer" type="button" disabled>Run Local Inference</button>
+          <button id="btn-start-worker" type="button">Start Full Worker + Seeder (Mode D+E)</button>
+          <button id="btn-query-directory" type="button">Query Mode A Directory</button>
+          <button id="btn-remote-infer" type="button" disabled>Run Remote Inference (Mode A)</button>
         </div>
       </section>
 
@@ -43,6 +46,8 @@
         <div><strong>Cache Backend:</strong> <span id="storage-backend">detecting</span></div>
         <div><strong>Cache Stats:</strong> <span id="cache-stats">chunks=0 bytes=0</span></div>
         <div><strong>Transport Mode:</strong> <span id="fallback-mode">idle</span></div>
+        <div><strong>Runtime Backend:</strong> <span id="runtime-backend">detecting</span></div>
+        <div><strong>Tab Visibility:</strong> <span id="tab-visibility">visible</span></div>
       </section>
 
       <section class="panel">
@@ -51,9 +56,15 @@
         <p id="rejection-alert" class="alert" role="alert"></p>
       </section>
 
-      <section class="panel">
-        <h2>Local Deterministic Inference Output</h2>
-        <pre id="inference-output">waiting for verified artifact...</pre>
+      <section class="panel two-col">
+        <div>
+          <h2>Local Deterministic Inference Output</h2>
+          <pre id="inference-output">waiting for verified artifact...</pre>
+        </div>
+        <div>
+          <h2>Mode A Remote Inference &amp; Failover Output</h2>
+          <pre id="remote-inference-output">query directory to discover full-worker peers...</pre>
+        </div>
       </section>
 
       <section class="panel two-col">
@@ -63,7 +74,8 @@
           <pre id="capabilities-view"></pre>
         </div>
         <div>
-          <h2>Artifact Manifest</h2>
+          <h2>Mode A Directory &amp; Artifact Manifest</h2>
+          <pre id="directory-view">[]</pre>
           <pre id="manifest-view"></pre>
         </div>
       </section>

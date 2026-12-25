@@ -10,18 +10,18 @@ Based on [WHITEPAPER.md](WHITEPAPER.md) and validated against current browser ca
 - [x] validate assumptions against current browser capabilities
 - [ ] define session graph schema
 - [ ] define worker lease schema
-- [ ] pick one demo runtime target (recommended: WebLLM or Transformers.js)
+- [x] pick one demo runtime target (recommended: WebLLM or Transformers.js — backend-agnostic `@browser-swarm-ai/runtime-browser` with WebGPU/LiteRT.js slot + deterministic WASM fallback)
 
 ## Phase 1 — Transport & Distribution (Mode B, D)
 Target: swarm download + local inference
 
-- [ ] implement minimal tracker/signaling service
-- [ ] implement browser swarm client (WebRTC data channels)
-- [ ] implement chunk verification (Web Crypto SHA-256)
-- [ ] implement local chunk cache (IndexedDB / OPFS)
-- [ ] implement manifest parser and validator
-- [ ] implement SCTP-aware chunk scheduling (buffer backpressure, adaptive pacing)
-- [ ] demo: browser peer downloads model chunks from swarm, loads locally, performs inference
+- [x] implement minimal tracker/signaling service
+- [x] implement browser swarm client (WebRTC data channels)
+- [x] implement chunk verification (Web Crypto SHA-256)
+- [x] implement local chunk cache (IndexedDB / OPFS)
+- [x] implement manifest parser and validator
+- [x] implement SCTP-aware chunk scheduling (buffer backpressure, adaptive pacing)
+- [x] demo: browser peer downloads model chunks from swarm, loads locally, performs inference
 
 **Validation notes:**
 - WebRTC SCTP window size is fixed at 128 KiB — implement multi-channel and adaptive pacing from the start
@@ -31,13 +31,13 @@ Target: swarm download + local inference
 ## Phase 2 — Capability & Roles (Mode A, D, E)
 Target: peer role advertisement and remote inference directory
 
-- [ ] implement peer capability detection (WebGPU limits, memory, storage)
-- [ ] implement role assignment based on detected capabilities
-- [ ] implement capability advertisement (bucketed to avoid fingerprinting)
-- [ ] implement remote inference directory (Mode A)
-- [ ] implement cooperative artifact hosting (Mode D)
-- [ ] implement full worker contribution (Mode E)
-- [ ] demo: weak client selects model from directory, full worker peer serves inference
+- [x] implement peer capability detection (WebGPU limits, memory, storage)
+- [x] implement role assignment based on detected capabilities
+- [x] implement capability advertisement (bucketed to avoid fingerprinting)
+- [x] implement remote inference directory (Mode A)
+- [x] implement cooperative artifact hosting (Mode D)
+- [x] implement full worker contribution (Mode E)
+- [x] demo: weak client selects model from directory, full worker peer serves inference
 
 **Validation notes:**
 - ~78% of users have WebGPU-capable devices; 22% need WASM fallback

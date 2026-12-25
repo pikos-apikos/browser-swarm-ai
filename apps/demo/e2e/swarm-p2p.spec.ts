@@ -189,4 +189,70 @@ test.describe("Real 2-Tab Browser WebRTC P2P Swarm Demo", () => {
 
     await context.close();
   });
+
+  test("Phase 2 Mode A/D/E: weak client discovers full worker via directory, runs verified remote inference over WebRTC, and fails over gracefully when worker closes", async ({
+    browser,
+  }) => {
+    const room = "model:e2e-phase2-mode-a";
+    const workerContext = await browser.newContext();
+    const clientContext = await browser.newContext();
+    const workerPage = await workerContext.newPage();
+    const clientPage = await clientContext.newPage();
+
+    const workerErrs = attachErrorCollectors(workerPage);
+    const clientErrs = attachErrorCollectors(clientPage);
+
+    const workerUrl = `${demoUrl}/?tracker=${encodeURIComponent(trackerUrl)}&room=${encodeURIComponent(room)}&ns=e2e-p2-worker`;
+    const clientUrl = `${demoUrl}/?tracker=${encodeURIComponent(trackerUrl)}&room=${encodeURIComponent(room)}&ns=e2e-p2-client`;
+
+    await workerPage.goto(workerUrl);
+    await clientPage.goto(clientUrl);
+
+    await expect(workerPage.locator("#status-badge")).toHaveText("ready");
+    await expect(clientPage.locator("#status-badge")).toHaveText("ready");
+
+    // Tab A starts as Mode D+E Full Worker + Seeder
+    await workerPage.locator("#btn-start-worker").click();
+    await expect(workerPage.locator("#status-badge")).toHaveText("worker-ready", {
+      timeout: 10_000,
+    });
+    await expect(workerPage.locator(".chunk-cell.seeded")).toHaveCount(8);
+
+    // Tab B (weak client-only) queries Mode A directory and discovers Tab A
+    await clientPage.locator("#btn-query-directory").click();
+    await expect(clientPage.locator("#directory-view")).toContainText(
+      "model:micro-q8-swarm-demo",
+      { timeout: 10_000 },
+    );
+    await expect(clientPage.locator("#directory-view")).toContainText("full-worker");
+    await expect(clientPage.locator("#directory-view")).not.toContainText("gpuVendor");
+
+    // Tab B executes remote inference served by Tab A over WebRTC DataChannel
+    await clientPage.locator("#btn-remote-infer").click();
+    await expect(clientPage.locator("#status-badge")).toHaveText("remote-verified", {
+      timeout: 15_000,
+    });
+    await expect(clientPage.locator("#remote-inference-output")).toContainText(
+      "[mode-a-remote] verified=true",
+    );
+    await expect(clientPage.locator("#remote-inference-output")).toContainText("concept=");
+
+    // Close Tab A (worker leaves) -> Tab B fails over gracefully to local fallback
+    await workerContext.close();
+
+    await clientPage.locator("#btn-remote-infer").click();
+    await expect(clientPage.locator("#status-badge")).toHaveText("fallback-verified", {
+      timeout: 15_000,
+    });
+    await expect(clientPage.locator("#remote-inference-output")).toContainText(
+      "[local-fallback]",
+    );
+
+    expect(workerErrs.consoleErrors).toEqual([]);
+    expect(workerErrs.pageErrors).toEqual([]);
+    expect(clientErrs.consoleErrors).toEqual([]);
+    expect(clientErrs.pageErrors).toEqual([]);
+
+    await clientContext.close();
+  });
 });

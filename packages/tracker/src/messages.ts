@@ -1,6 +1,12 @@
 import {
   isSafeIdentifier,
+  isValidSha256Hex,
+  type BucketedCapabilities,
+  type ConcurrencyTier,
+  type GpuBufferTier,
+  type MemoryTier,
   type PeerRole,
+  type StorageTier,
 } from "@browser-swarm-ai/protocol";
 
 export type TrackerErrorCode =
@@ -13,6 +19,27 @@ export type TrackerErrorCode =
   | "SERVER_FULL"
   | "NOT_IN_ROOM"
   | "PEER_NOT_FOUND";
+
+export type DirectoryExecutionMode = "mode-a" | "mode-d" | "mode-e";
+
+export interface DirectoryModelAdvertisement {
+  readonly modelId: string;
+  readonly version: string;
+  readonly modelDigest: string;
+  readonly modes: readonly DirectoryExecutionMode[];
+}
+
+export interface DirectoryEntrySummary {
+  readonly peerId: string;
+  readonly roomId: string;
+  readonly modelId: string;
+  readonly version: string;
+  readonly modelDigest: string;
+  readonly roles: readonly PeerRole[];
+  readonly modes: readonly DirectoryExecutionMode[];
+  readonly capabilities: BucketedCapabilities;
+  readonly lastHeartbeatAt: number;
+}
 
 export type SignalPayload =
   | {
@@ -50,6 +77,26 @@ export type ClientMessage =
   | {
       readonly type: "leave";
       readonly roomId: string;
+    }
+  | {
+      readonly type: "directory_publish";
+      readonly roomId: string;
+      readonly roles: readonly PeerRole[];
+      readonly capabilities: BucketedCapabilities;
+      readonly models: readonly DirectoryModelAdvertisement[];
+    }
+  | {
+      readonly type: "directory_heartbeat";
+    }
+  | {
+      readonly type: "directory_withdraw";
+      readonly modelId?: string;
+    }
+  | {
+      readonly type: "directory_query";
+      readonly modelId?: string;
+      readonly role?: PeerRole;
+      readonly mode?: DirectoryExecutionMode;
     };
 
 export type ServerMessage =
@@ -79,6 +126,10 @@ export type ServerMessage =
       readonly payload: SignalPayload;
     }
   | {
+      readonly type: "directory_list";
+      readonly entries: readonly DirectoryEntrySummary[];
+    }
+  | {
       readonly type: "error";
       readonly code: TrackerErrorCode;
       readonly message: string;
@@ -105,13 +156,52 @@ const VALID_ROLES = new Set<PeerRole>([
   "bridge-peer",
 ]);
 
+const VALID_DIRECTORY_MODES = new Set<DirectoryExecutionMode>([
+  "mode-a",
+  "mode-d",
+  "mode-e",
+]);
+
+const VALID_MEMORY_TIERS = new Set<MemoryTier>([
+  "lt-2gb",
+  "2gb-4gb",
+  "4gb-8gb",
+  "8gb-plus",
+  "unknown",
+]);
+
+const VALID_GPU_BUFFER_TIERS = new Set<GpuBufferTier>([
+  "none",
+  "lt-256mb",
+  "256mb-1gb",
+  "1gb-plus",
+]);
+
+const VALID_STORAGE_TIERS = new Set<StorageTier>([
+  "lt-512mb",
+  "512mb-2gb",
+  "2gb-8gb",
+  "8gb-plus",
+  "unknown",
+]);
+
+const VALID_CONCURRENCY_TIERS = new Set<ConcurrencyTier>([
+  "low",
+  "medium",
+  "high",
+  "unknown",
+]);
+
 const MAX_SDP_LENGTH = 32_768;
 const MAX_ICE_CANDIDATE_LENGTH = 2_048;
 const MAX_CHUNKS_ANNOUNCED = 4_096;
+const MAX_DIRECTORY_MODELS_PER_PEER = 16;
 
 function isPlainRecord(
   value: unknown,
-): { ok: true; record: Record<string, unknown> } | { ok: false; code: TrackerErrorCode; message: string } {
+):
+  | { ok: true; record: Record<string, unknown> }
+  | { ok: false; code: TrackerErrorCode; message: string } {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return {
       ok: false,
@@ -162,9 +252,303 @@ const SDP_PAYLOAD_KEYS = new Set(["kind", "sdp"]);
 const ICE_PAYLOAD_KEYS = new Set(["kind", "candidate"]);
 const ICE_CANDIDATE_KEYS = new Set(["candidate", "sdpMid", "sdpMLineIndex"]);
 
+const DIRECTORY_PUBLISH_KEYS = new Set([
+  "type",
+  "roomId",
+  "roles",
+  "capabilities",
+  "models",
+]);
+const DIRECTORY_HEARTBEAT_KEYS = new Set(["type"]);
+const DIRECTORY_WITHDRAW_KEYS = new Set(["type", "modelId"]);
+const DIRECTORY_QUERY_KEYS = new Set(["type", "modelId", "role", "mode"]);
+const DIRECTORY_MODEL_KEYS = new Set([
+  "modelId",
+  "version",
+  "modelDigest",
+  "modes",
+]);
+
+const CAPABILITY_KEYS = new Set([
+  "runtime",
+  "memoryTier",
+  "gpuBufferTier",
+  "storageTier",
+  "concurrencyTier",
+  "isNativeBridge",
+  "policies",
+]);
+const CAPABILITY_RUNTIME_KEYS = new Set([
+  "webgpu",
+  "webnn",
+  "wasm",
+  "sharedArrayBuffer",
+]);
+const CAPABILITY_POLICY_KEYS = new Set([
+  "coordinatorEnabled",
+  "acceptSeeding",
+  "acceptInference",
+  "acceptAdaptation",
+]);
+
+function parseRolesList(
+  rawRoles: unknown,
+):
+  | { ok: true; roles: PeerRole[] }
+  | { ok: false; code: TrackerErrorCode; message: string } {
+  const roles: PeerRole[] = [];
+  if (rawRoles !== undefined) {
+    if (!Array.isArray(rawRoles) || rawRoles.length > 8) {
+      return {
+        ok: false,
+        code: "INVALID_MESSAGE",
+        message: "invalid roles list",
+      };
+    }
+    const seen = new Set<PeerRole>();
+    for (const item of rawRoles) {
+      if (typeof item !== "string" || !VALID_ROLES.has(item as PeerRole)) {
+        return {
+          ok: false,
+          code: "INVALID_MESSAGE",
+          message: "unsupported peer role",
+        };
+      }
+      const role = item as PeerRole;
+      if (!seen.has(role)) {
+        seen.add(role);
+        roles.push(role);
+      }
+    }
+  }
+  if (roles.length === 0) {
+    roles.push("client-only");
+  }
+  return { ok: true, roles };
+}
+
+function parseBucketedCapabilities(
+  raw: unknown,
+):
+  | { ok: true; capabilities: BucketedCapabilities }
+  | { ok: false; code: TrackerErrorCode; message: string } {
+  const checked = isPlainRecord(raw);
+  if (!checked.ok) {
+    return checked;
+  }
+  const rec = checked.record;
+  const keysOk = assertAllowedKeys(rec, CAPABILITY_KEYS);
+  if (!keysOk.ok) {
+    return keysOk;
+  }
+
+  const rtChecked = isPlainRecord(rec["runtime"]);
+  if (!rtChecked.ok) {
+    return rtChecked;
+  }
+  const rtKeysOk = assertAllowedKeys(rtChecked.record, CAPABILITY_RUNTIME_KEYS);
+  if (!rtKeysOk.ok) {
+    return rtKeysOk;
+  }
+  const webgpu = rtChecked.record["webgpu"];
+  const webnn = rtChecked.record["webnn"];
+  const wasm = rtChecked.record["wasm"];
+  const sharedArrayBuffer = rtChecked.record["sharedArrayBuffer"];
+  if (
+    typeof webgpu !== "boolean" ||
+    typeof webnn !== "boolean" ||
+    typeof wasm !== "boolean" ||
+    typeof sharedArrayBuffer !== "boolean"
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_MESSAGE",
+      message: "invalid capabilities.runtime booleans",
+    };
+  }
+
+  const memoryTier = rec["memoryTier"];
+  const gpuBufferTier = rec["gpuBufferTier"];
+  const storageTier = rec["storageTier"];
+  const concurrencyTier = rec["concurrencyTier"];
+  const isNativeBridge = rec["isNativeBridge"];
+  if (
+    typeof memoryTier !== "string" ||
+    !VALID_MEMORY_TIERS.has(memoryTier as MemoryTier) ||
+    typeof gpuBufferTier !== "string" ||
+    !VALID_GPU_BUFFER_TIERS.has(gpuBufferTier as GpuBufferTier) ||
+    typeof storageTier !== "string" ||
+    !VALID_STORAGE_TIERS.has(storageTier as StorageTier) ||
+    typeof concurrencyTier !== "string" ||
+    !VALID_CONCURRENCY_TIERS.has(concurrencyTier as ConcurrencyTier) ||
+    typeof isNativeBridge !== "boolean"
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_MESSAGE",
+      message: "invalid bucketed capability tier values",
+    };
+  }
+
+  const polChecked = isPlainRecord(rec["policies"]);
+  if (!polChecked.ok) {
+    return polChecked;
+  }
+  const polKeysOk = assertAllowedKeys(polChecked.record, CAPABILITY_POLICY_KEYS);
+  if (!polKeysOk.ok) {
+    return polKeysOk;
+  }
+  const coordinatorEnabled = polChecked.record["coordinatorEnabled"];
+  const acceptSeeding = polChecked.record["acceptSeeding"];
+  const acceptInference = polChecked.record["acceptInference"];
+  const acceptAdaptation = polChecked.record["acceptAdaptation"];
+  if (
+    typeof coordinatorEnabled !== "boolean" ||
+    typeof acceptSeeding !== "boolean" ||
+    typeof acceptInference !== "boolean" ||
+    typeof acceptAdaptation !== "boolean"
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_MESSAGE",
+      message: "invalid capabilities.policies booleans",
+    };
+  }
+
+  return {
+    ok: true,
+    capabilities: {
+      runtime: { webgpu, webnn, wasm, sharedArrayBuffer },
+      memoryTier: memoryTier as MemoryTier,
+      gpuBufferTier: gpuBufferTier as GpuBufferTier,
+      storageTier: storageTier as StorageTier,
+      concurrencyTier: concurrencyTier as ConcurrencyTier,
+      isNativeBridge,
+      policies: {
+        coordinatorEnabled,
+        acceptSeeding,
+        acceptInference,
+        acceptAdaptation,
+      },
+    },
+  };
+}
+
+function parseDirectoryModels(
+  raw: unknown,
+  roles: readonly PeerRole[],
+):
+  | { ok: true; models: DirectoryModelAdvertisement[] }
+  | { ok: false; code: TrackerErrorCode; message: string } {
+  if (
+    !Array.isArray(raw) ||
+    raw.length === 0 ||
+    raw.length > MAX_DIRECTORY_MODELS_PER_PEER
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_MESSAGE",
+      message: "models must be a non-empty array (max 16 entries)",
+    };
+  }
+
+  const hasFullWorker = roles.includes("full-worker");
+  const hasChunkSeeder = roles.includes("chunk-seeder");
+  const seenModelIds = new Set<string>();
+  const models: DirectoryModelAdvertisement[] = [];
+
+  for (const item of raw) {
+    const checked = isPlainRecord(item);
+    if (!checked.ok) {
+      return checked;
+    }
+    const keysOk = assertAllowedKeys(checked.record, DIRECTORY_MODEL_KEYS);
+    if (!keysOk.ok) {
+      return keysOk;
+    }
+
+    const modelId = checked.record["modelId"];
+    const version = checked.record["version"];
+    const modelDigest = checked.record["modelDigest"];
+    const rawModes = checked.record["modes"];
+
+    if (!isSafeIdentifier(modelId) || !isSafeIdentifier(version)) {
+      return {
+        ok: false,
+        code: "INVALID_MESSAGE",
+        message: "invalid modelId or version in directory advertisement",
+      };
+    }
+    if (seenModelIds.has(modelId)) {
+      return {
+        ok: false,
+        code: "INVALID_MESSAGE",
+        message: `duplicate modelId "${modelId}" in directory advertisement`,
+      };
+    }
+    seenModelIds.add(modelId);
+
+    if (!isValidSha256Hex(modelDigest)) {
+      return {
+        ok: false,
+        code: "INVALID_MESSAGE",
+        message: "modelDigest must be a 64-character lowercase hex digest",
+      };
+    }
+
+    if (!Array.isArray(rawModes) || rawModes.length === 0 || rawModes.length > 3) {
+      return {
+        ok: false,
+        code: "INVALID_MESSAGE",
+        message: "modes must be a non-empty array of valid execution modes",
+      };
+    }
+
+    const modes: DirectoryExecutionMode[] = [];
+    const seenModes = new Set<DirectoryExecutionMode>();
+    for (const m of rawModes) {
+      if (
+        typeof m !== "string" ||
+        !VALID_DIRECTORY_MODES.has(m as DirectoryExecutionMode)
+      ) {
+        return {
+          ok: false,
+          code: "INVALID_MESSAGE",
+          message: "unsupported directory execution mode",
+        };
+      }
+      const mode = m as DirectoryExecutionMode;
+      if ((mode === "mode-a" || mode === "mode-e") && !hasFullWorker) {
+        return {
+          ok: false,
+          code: "INVALID_MESSAGE",
+          message: "mode-a/mode-e advertisement requires full-worker role",
+        };
+      }
+      if (mode === "mode-d" && !hasChunkSeeder) {
+        return {
+          ok: false,
+          code: "INVALID_MESSAGE",
+          message: "mode-d advertisement requires chunk-seeder role",
+        };
+      }
+      if (!seenModes.has(mode)) {
+        seenModes.add(mode);
+        modes.push(mode);
+      }
+    }
+
+    models.push({ modelId, version, modelDigest, modes });
+  }
+
+  return { ok: true, models };
+}
+
 function parseSignalPayload(
   raw: unknown,
-): { ok: true; payload: SignalPayload } | { ok: false; code: TrackerErrorCode; message: string } {
+):
+  | { ok: true; payload: SignalPayload }
+  | { ok: false; code: TrackerErrorCode; message: string } {
   const checked = isPlainRecord(raw);
   if (!checked.ok) {
     return checked;
@@ -212,7 +596,11 @@ function parseSignalPayload(
       };
     }
     const sdpMid = candChecked.record["sdpMid"];
-    if (sdpMid !== undefined && sdpMid !== null && (typeof sdpMid !== "string" || sdpMid.length > 64)) {
+    if (
+      sdpMid !== undefined &&
+      sdpMid !== null &&
+      (typeof sdpMid !== "string" || sdpMid.length > 64)
+    ) {
       return {
         ok: false,
         code: "INVALID_MESSAGE",
@@ -288,34 +676,9 @@ export function parseClientMessage(rawText: string): ParseClientMessageResult {
       };
     }
 
-    const rawRoles = rec["roles"];
-    const roles: PeerRole[] = [];
-    if (rawRoles !== undefined) {
-      if (!Array.isArray(rawRoles) || rawRoles.length > 8) {
-        return {
-          ok: false,
-          code: "INVALID_MESSAGE",
-          message: "invalid roles list",
-        };
-      }
-      const seen = new Set<PeerRole>();
-      for (const item of rawRoles) {
-        if (typeof item !== "string" || !VALID_ROLES.has(item as PeerRole)) {
-          return {
-            ok: false,
-            code: "INVALID_MESSAGE",
-            message: "unsupported peer role",
-          };
-        }
-        const role = item as PeerRole;
-        if (!seen.has(role)) {
-          seen.add(role);
-          roles.push(role);
-        }
-      }
-    }
-    if (roles.length === 0) {
-      roles.push("client-only");
+    const rolesResult = parseRolesList(rec["roles"]);
+    if (!rolesResult.ok) {
+      return rolesResult;
     }
 
     const rawChunks = rec["hasChunks"];
@@ -354,7 +717,7 @@ export function parseClientMessage(rawText: string): ParseClientMessageResult {
       message: {
         type: "announce",
         roomId,
-        roles,
+        roles: rolesResult.roles,
         hasChunks,
       },
     };
@@ -407,6 +770,120 @@ export function parseClientMessage(rawText: string): ParseClientMessageResult {
       message: {
         type: "leave",
         roomId,
+      },
+    };
+  }
+
+  if (type === "directory_publish") {
+    const keysOk = assertAllowedKeys(rec, DIRECTORY_PUBLISH_KEYS);
+    if (!keysOk.ok) {
+      return keysOk;
+    }
+    const roomId = rec["roomId"];
+    if (!isSafeIdentifier(roomId)) {
+      return {
+        ok: false,
+        code: "INVALID_MESSAGE",
+        message: "invalid roomId in directory_publish",
+      };
+    }
+    const rolesResult = parseRolesList(rec["roles"]);
+    if (!rolesResult.ok) {
+      return rolesResult;
+    }
+    const capsResult = parseBucketedCapabilities(rec["capabilities"]);
+    if (!capsResult.ok) {
+      return capsResult;
+    }
+    const modelsResult = parseDirectoryModels(rec["models"], rolesResult.roles);
+    if (!modelsResult.ok) {
+      return modelsResult;
+    }
+    return {
+      ok: true,
+      message: {
+        type: "directory_publish",
+        roomId,
+        roles: rolesResult.roles,
+        capabilities: capsResult.capabilities,
+        models: modelsResult.models,
+      },
+    };
+  }
+
+  if (type === "directory_heartbeat") {
+    const keysOk = assertAllowedKeys(rec, DIRECTORY_HEARTBEAT_KEYS);
+    if (!keysOk.ok) {
+      return keysOk;
+    }
+    return { ok: true, message: { type: "directory_heartbeat" } };
+  }
+
+  if (type === "directory_withdraw") {
+    const keysOk = assertAllowedKeys(rec, DIRECTORY_WITHDRAW_KEYS);
+    if (!keysOk.ok) {
+      return keysOk;
+    }
+    const modelId = rec["modelId"];
+    if (modelId !== undefined && !isSafeIdentifier(modelId)) {
+      return {
+        ok: false,
+        code: "INVALID_MESSAGE",
+        message: "invalid modelId in directory_withdraw",
+      };
+    }
+    return {
+      ok: true,
+      message: {
+        type: "directory_withdraw",
+        ...(modelId !== undefined ? { modelId } : {}),
+      },
+    };
+  }
+
+  if (type === "directory_query") {
+    const keysOk = assertAllowedKeys(rec, DIRECTORY_QUERY_KEYS);
+    if (!keysOk.ok) {
+      return keysOk;
+    }
+    const modelId = rec["modelId"];
+    if (modelId !== undefined && !isSafeIdentifier(modelId)) {
+      return {
+        ok: false,
+        code: "INVALID_MESSAGE",
+        message: "invalid modelId filter in directory_query",
+      };
+    }
+    const role = rec["role"];
+    if (
+      role !== undefined &&
+      (typeof role !== "string" || !VALID_ROLES.has(role as PeerRole))
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_MESSAGE",
+        message: "invalid role filter in directory_query",
+      };
+    }
+    const mode = rec["mode"];
+    if (
+      mode !== undefined &&
+      (typeof mode !== "string" ||
+        !VALID_DIRECTORY_MODES.has(mode as DirectoryExecutionMode))
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_MESSAGE",
+        message: "invalid mode filter in directory_query",
+      };
+    }
+    return {
+      ok: true,
+      message: {
+        type: "directory_query",
+        ...(modelId !== undefined ? { modelId } : {}),
+        ...(role !== undefined ? { role: role as PeerRole } : {}),
+        ...(mode !== undefined ? { mode: mode as DirectoryExecutionMode } : {}),
       },
     };
   }
