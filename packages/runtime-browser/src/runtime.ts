@@ -220,6 +220,17 @@ export function createBrowserRuntime(
   let loadedModel: LoadedModelHandle | null = null;
   let attachedAdapter: AdapterManifestV1 | null = null;
   let generation = 0;
+  let disposed = false;
+  let engineLoadMutex: Promise<void> = Promise.resolve();
+
+  function runSerializedEngineLoad(fn: () => Promise<void>): Promise<void> {
+    const next = engineLoadMutex.then(fn, fn);
+    engineLoadMutex = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  }
 
   return {
     backend: engine.kind,
@@ -249,6 +260,7 @@ export function createBrowserRuntime(
       }
 
       const loadGen = ++generation;
+      disposed = false;
       const artId = artifactStorageId(manifest);
       const assembled = new Uint8Array(manifest.totalSize);
       let offset = 0;
@@ -291,15 +303,23 @@ export function createBrowserRuntime(
       }
 
       const modelDigest = await computeArtifactDigest(manifest.chunks);
-      if (loadGen !== generation) {
+      if (loadGen !== generation || disposed) {
         throw new Error("runtime was disposed or reloaded during model load");
       }
 
-      await engine.loadWeights(manifest, assembled, modelDigest);
-      if (loadGen !== generation) {
-        engine.dispose();
-        throw new Error("runtime was disposed or reloaded during model load");
-      }
+      await runSerializedEngineLoad(async () => {
+        if (loadGen !== generation || disposed) {
+          throw new Error("runtime was disposed or reloaded during model load");
+        }
+        await engine.loadWeights(manifest, assembled, modelDigest);
+        if (disposed) {
+          engine.dispose();
+          throw new Error("runtime was disposed during model load");
+        }
+        if (loadGen !== generation) {
+          throw new Error("runtime was reloaded during model load");
+        }
+      });
 
       attachedAdapter = null;
       loadedModel = Object.freeze({
@@ -426,6 +446,7 @@ export function createBrowserRuntime(
 
     dispose(): void {
       generation += 1;
+      disposed = true;
       engine.dispose();
       loadedModel = null;
       attachedAdapter = null;

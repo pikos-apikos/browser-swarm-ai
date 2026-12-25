@@ -161,6 +161,7 @@ describe("@browser-swarm-ai/tracker Mode A directory & TTL expiry", () => {
     const client = await createTestClient(url);
     const caps = detectBucketedCapabilities({
       hasWasm: true,
+      deviceMemoryGb: 8,
       acceptInference: true,
     });
 
@@ -197,6 +198,35 @@ describe("@browser-swarm-ai/tracker Mode A directory & TTL expiry", () => {
       JSON.stringify({
         type: "directory_withdraw",
         modelId: "model:withdraw-test",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(server.getStats().directoryEntries).toBe(0);
+
+    // Re-publish then leave room -> directory entries for that room must be evicted immediately
+    worker.ws.send(
+      JSON.stringify({
+        type: "directory_publish",
+        roomId: "model:withdraw-test",
+        roles: ["full-worker"],
+        capabilities: caps,
+        models: [
+          {
+            modelId: "model:withdraw-test",
+            version: "1.0.0",
+            modelDigest: "b".repeat(64),
+            modes: ["mode-a"],
+          },
+        ],
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(server.getStats().directoryEntries).toBe(1);
+
+    worker.ws.send(
+      JSON.stringify({
+        type: "leave",
+        roomId: "model:withdraw-test",
       }),
     );
     await new Promise((r) => setTimeout(r, 20));
@@ -246,6 +276,7 @@ describe("@browser-swarm-ai/tracker Mode A directory & TTL expiry", () => {
     const peer = await createTestClient(url);
     const caps = detectBucketedCapabilities({
       hasWasm: true,
+      deviceMemoryGb: 8,
       acceptInference: true,
     });
 
@@ -334,6 +365,51 @@ describe("@browser-swarm-ai/tracker Mode A directory & TTL expiry", () => {
       }),
     );
     expect(storageMismatch.ok).toBe(false);
+
+    const lowRamFullWorker = parseClientMessage(
+      JSON.stringify({
+        type: "directory_publish",
+        roomId: "model:bad",
+        roles: ["full-worker"],
+        capabilities: detectBucketedCapabilities({
+          hasWasm: true,
+          deviceMemoryGb: 1, // lt-2gb
+          acceptInference: true,
+        }),
+        models: [
+          {
+            modelId: "model:bad",
+            version: "1.0.0",
+            modelDigest: "c".repeat(64),
+            modes: ["mode-a"],
+          },
+        ],
+      }),
+    );
+    expect(lowRamFullWorker.ok).toBe(false);
+
+    const noComputeFullWorker = parseClientMessage(
+      JSON.stringify({
+        type: "directory_publish",
+        roomId: "model:bad",
+        roles: ["full-worker"],
+        capabilities: detectBucketedCapabilities({
+          hasWasm: false,
+          hasWebGpu: false,
+          deviceMemoryGb: 8,
+          acceptInference: true,
+        }),
+        models: [
+          {
+            modelId: "model:bad",
+            version: "1.0.0",
+            modelDigest: "c".repeat(64),
+            modes: ["mode-a"],
+          },
+        ],
+      }),
+    );
+    expect(noComputeFullWorker.ok).toBe(false);
 
     const fingerprintLeak = parseClientMessage(
       JSON.stringify({

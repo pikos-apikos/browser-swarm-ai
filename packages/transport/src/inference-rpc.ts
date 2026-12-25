@@ -107,17 +107,17 @@ export type RemoteInferenceResult =
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const REQUEST_KEYS = new Set(["requestId", "modelId", "prompt", "maxTokens"]);
-const CHUNK_KEYS = new Set(["requestId", "seq", "delta"]);
-const COMPLETE_KEYS = new Set([
+const CHUNK_META_KEYS = new Set(["requestId", "seq"]);
+const COMPLETE_META_KEYS = new Set([
   "requestId",
   "modelId",
   "modelDigest",
   "backend",
-  "outputText",
   "responseSha256",
   "elapsedMs",
 ]);
 const ERROR_KEYS = new Set(["requestId", "code", "message"]);
+const MAX_META_JSON_BYTES = 2_048;
 
 const VALID_ERROR_CODES = new Set<InferenceRpcErrorCode>([
   "INVALID_REQUEST",
@@ -270,6 +270,58 @@ export function decodeInferRequestPayload(bytes: Uint8Array): InferRequestPayloa
   };
 }
 
+function encodeMetaTextEnvelope(
+  meta: Record<string, unknown>,
+  rawTextBytes: Uint8Array,
+  label: string,
+): Uint8Array {
+  const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
+  if (metaBytes.byteLength > MAX_META_JSON_BYTES) {
+    throw new Error(`${label} metadata exceeds ${MAX_META_JSON_BYTES} bytes`);
+  }
+  const out = new Uint8Array(4 + metaBytes.byteLength + rawTextBytes.byteLength);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  view.setUint32(0, metaBytes.byteLength, false);
+  out.set(metaBytes, 4);
+  out.set(rawTextBytes, 4 + metaBytes.byteLength);
+  return out;
+}
+
+function decodeMetaTextEnvelope(
+  bytes: Uint8Array,
+  allowedMetaKeys: ReadonlySet<string>,
+  label: string,
+): { readonly meta: Record<string, unknown>; readonly text: string } {
+  if (bytes.byteLength < 6 || bytes.byteLength > MAX_CHUNK_SIZE_BYTES) {
+    throw new Error(`${label} envelope byte length out of bounds`);
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const metaLen = view.getUint32(0, false);
+  if (
+    metaLen < 2 ||
+    metaLen > MAX_META_JSON_BYTES ||
+    4 + metaLen >= bytes.byteLength
+  ) {
+    throw new Error(`${label} metadata length out of bounds`);
+  }
+  const metaBytes = bytes.subarray(4, 4 + metaLen);
+  const textBytes = bytes.subarray(4 + metaLen);
+  if (
+    textBytes.byteLength === 0 ||
+    textBytes.byteLength > MAX_INFER_RESPONSE_BYTES
+  ) {
+    throw new Error(`${label} raw text byte length out of bounds`);
+  }
+  const meta = parseJsonObject(metaBytes, allowedMetaKeys, label);
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(textBytes);
+  } catch {
+    throw new Error(`${label} raw text is not valid UTF-8`);
+  }
+  return { meta, text };
+}
+
 export function encodeInferChunkFrame(payload: InferChunkPayload): Uint8Array {
   if (!isSafeIdentifier(payload.requestId)) {
     throw new Error("invalid requestId in INFER_CHUNK");
@@ -285,19 +337,30 @@ export function encodeInferChunkFrame(payload: InferChunkPayload): Uint8Array {
   if (typeof payload.delta !== "string" || payload.delta.length === 0) {
     throw new Error("INFER_CHUNK delta must be a non-empty string");
   }
-  const jsonBytes = new TextEncoder().encode(JSON.stringify(payload));
+  const deltaBytes = new TextEncoder().encode(payload.delta);
+  if (deltaBytes.byteLength > MAX_INFER_RESPONSE_BYTES) {
+    throw new Error("INFER_CHUNK delta exceeds MAX_INFER_RESPONSE_BYTES");
+  }
+  const envelope = encodeMetaTextEnvelope(
+    { requestId: payload.requestId, seq: payload.seq },
+    deltaBytes,
+    "INFER_CHUNK",
+  );
   return encodeFrame({
     type: FrameType.INFER_CHUNK,
     chunkIndex: payload.seq,
-    payload: jsonBytes,
+    payload: envelope,
   });
 }
 
 export function decodeInferChunkPayload(bytes: Uint8Array): InferChunkPayload {
-  const rec = parseJsonObject(bytes, CHUNK_KEYS, "INFER_CHUNK");
+  const { meta: rec, text: delta } = decodeMetaTextEnvelope(
+    bytes,
+    CHUNK_META_KEYS,
+    "INFER_CHUNK",
+  );
   const requestId = rec["requestId"];
   const seq = rec["seq"];
-  const delta = rec["delta"];
 
   if (!isSafeIdentifier(requestId)) {
     throw new Error("invalid requestId in INFER_CHUNK");
@@ -310,11 +373,7 @@ export function decodeInferChunkPayload(bytes: Uint8Array): InferChunkPayload {
   ) {
     throw new Error("invalid seq in INFER_CHUNK");
   }
-  if (
-    typeof delta !== "string" ||
-    delta.length === 0 ||
-    new TextEncoder().encode(delta).byteLength > MAX_INFER_RESPONSE_BYTES
-  ) {
+  if (delta.length === 0) {
     throw new Error("invalid or empty delta in INFER_CHUNK");
   }
   return { requestId, seq, delta };
@@ -323,6 +382,18 @@ export function decodeInferChunkPayload(bytes: Uint8Array): InferChunkPayload {
 export function encodeInferCompleteFrame(
   payload: InferCompletePayload,
 ): Uint8Array {
+  if (
+    !isSafeIdentifier(payload.requestId) ||
+    !isSafeIdentifier(payload.modelId)
+  ) {
+    throw new Error("invalid requestId or modelId in INFER_COMPLETE");
+  }
+  if (
+    !isValidSha256Hex(payload.modelDigest) ||
+    !isValidSha256Hex(payload.responseSha256)
+  ) {
+    throw new Error("invalid SHA-256 digest in INFER_COMPLETE");
+  }
   const outBytes = new TextEncoder().encode(payload.outputText);
   if (
     outBytes.byteLength === 0 ||
@@ -338,23 +409,37 @@ export function encodeInferCompleteFrame(
   ) {
     throw new Error("INFER_COMPLETE elapsedMs out of bounds");
   }
-  const jsonBytes = new TextEncoder().encode(JSON.stringify(payload));
+  const envelope = encodeMetaTextEnvelope(
+    {
+      requestId: payload.requestId,
+      modelId: payload.modelId,
+      modelDigest: payload.modelDigest,
+      backend: payload.backend,
+      responseSha256: payload.responseSha256,
+      elapsedMs: payload.elapsedMs,
+    },
+    outBytes,
+    "INFER_COMPLETE",
+  );
   return encodeFrame({
     type: FrameType.INFER_COMPLETE,
     chunkIndex: 0,
-    payload: jsonBytes,
+    payload: envelope,
   });
 }
 
 export function decodeInferCompletePayload(
   bytes: Uint8Array,
 ): InferCompletePayload {
-  const rec = parseJsonObject(bytes, COMPLETE_KEYS, "INFER_COMPLETE");
+  const { meta: rec, text: outputText } = decodeMetaTextEnvelope(
+    bytes,
+    COMPLETE_META_KEYS,
+    "INFER_COMPLETE",
+  );
   const requestId = rec["requestId"];
   const modelId = rec["modelId"];
   const modelDigest = rec["modelDigest"];
   const backend = rec["backend"];
-  const outputText = rec["outputText"];
   const responseSha256 = rec["responseSha256"];
   const elapsedMs = rec["elapsedMs"];
 
@@ -366,16 +451,6 @@ export function decodeInferCompletePayload(
   }
   if (typeof backend !== "string" || backend.length === 0 || backend.length > 64) {
     throw new Error("invalid backend in INFER_COMPLETE");
-  }
-  if (typeof outputText !== "string") {
-    throw new Error("invalid outputText in INFER_COMPLETE");
-  }
-  const outBytes = new TextEncoder().encode(outputText);
-  if (
-    outBytes.byteLength === 0 ||
-    outBytes.byteLength > MAX_INFER_RESPONSE_BYTES
-  ) {
-    throw new Error("INFER_COMPLETE outputText exceeds response cap");
   }
   if (
     typeof elapsedMs !== "number" ||

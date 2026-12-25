@@ -356,5 +356,41 @@ describe("@browser-swarm-ai/runtime-browser", () => {
     resolveLoad();
     await expect(loadPromise).rejects.toThrow(/disposed or reloaded/);
     expect(loadRaceRt.getLoadedModel()).toBeNull();
+
+    // dispose() followed by a fresh loadFromChunkStore() succeeds and runs infer()
+    const reloaded = await loadRaceRt.loadFromChunkStore(manifest, store);
+    expect(reloaded.modelId).toBe(manifest.modelId);
+    const postDisposeOut = await loadRaceRt.infer({ prompt: "after dispose reload" });
+    expect(postDisposeOut.outputText).toContain("[wasm-fallback]");
+
+    // Overlapping loads: slow load A + fast load B -> B remains usable for infer() after A settles
+    let resolveSlowA!: () => void;
+    const slowAStore: ChunkStore = {
+      ...store,
+      backend: "memory",
+      putVerifiedChunk: store.putVerifiedChunk.bind(store),
+      hasChunk: store.hasChunk.bind(store),
+      deleteArtifact: store.deleteArtifact.bind(store),
+      getStats: store.getStats.bind(store),
+      checkQuota: store.checkQuota.bind(store),
+      async getChunk(artId, idx) {
+        if (idx === 1) {
+          await new Promise<void>((r) => {
+            resolveSlowA = r;
+          });
+        }
+        return store.getChunk(artId, idx);
+      },
+    };
+    const overlapRt = createBrowserRuntime({ hasWebGpu: false });
+    const loadA = overlapRt.loadFromChunkStore(manifest, slowAStore);
+    await new Promise((r) => setTimeout(r, 10));
+    const loadB = overlapRt.loadFromChunkStore(manifest, store);
+    const handleB = await loadB;
+    expect(handleB.modelId).toBe(manifest.modelId);
+    resolveSlowA();
+    await expect(loadA).rejects.toThrow(/disposed or reloaded/);
+    const afterOverlapOut = await overlapRt.infer({ prompt: "B still alive" });
+    expect(afterOverlapOut.outputText).toContain("[wasm-fallback]");
   });
 });

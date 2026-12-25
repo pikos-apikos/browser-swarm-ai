@@ -181,6 +181,18 @@ export function createTrackerServer(
     conn.rolesByRoom.delete(roomId);
     conn.chunksByRoom.delete(roomId);
 
+    const modelsMap = directoryByPeer.get(conn.peerId);
+    if (modelsMap) {
+      for (const [modelId, entry] of Array.from(modelsMap.entries())) {
+        if (entry.roomId === roomId) {
+          modelsMap.delete(modelId);
+        }
+      }
+      if (modelsMap.size === 0) {
+        directoryByPeer.delete(conn.peerId);
+      }
+    }
+
     for (const otherId of memberIds) {
       const other = peers.get(otherId);
       if (other) {

@@ -857,6 +857,17 @@ export class WebRtcSwarmClient {
     });
   }
 
+  private rejectPendingInferencesNonFailover(
+    session: RemotePeerSession,
+    reason: string,
+  ): void {
+    for (const [reqId, inf] of Array.from(session.pendingInferences.entries())) {
+      clearTimeout(inf.timer);
+      session.pendingInferences.delete(reqId);
+      inf.reject(new InferenceRpcError("INTEGRITY_MISMATCH", reason, false));
+    }
+  }
+
   private async handleChannelMessage(
     session: RemotePeerSession,
     rawData: unknown,
@@ -864,12 +875,14 @@ export class WebRtcSwarmClient {
     let buffer: ArrayBuffer;
     if (rawData instanceof ArrayBuffer) {
       if (rawData.byteLength > MAX_FRAME_BYTES) {
+        this.rejectPendingInferencesNonFailover(session, "oversized binary frame");
         session.disconnect("oversized binary frame");
         return;
       }
       buffer = rawData;
     } else if (rawData instanceof Blob) {
       if (rawData.size > MAX_FRAME_BYTES) {
+        this.rejectPendingInferencesNonFailover(session, "oversized Blob frame");
         session.disconnect("oversized Blob frame");
         return;
       }
@@ -882,6 +895,7 @@ export class WebRtcSwarmClient {
     try {
       frame = decodeFrame(buffer);
     } catch {
+      this.rejectPendingInferencesNonFailover(session, "malformed binary frame");
       session.disconnect("malformed binary frame");
       return;
     }
@@ -954,6 +968,7 @@ export class WebRtcSwarmClient {
       try {
         chunkPayload = decodeInferChunkPayload(frame.payload);
       } catch {
+        this.rejectPendingInferencesNonFailover(session, "malformed INFER_CHUNK frame");
         session.disconnect("malformed INFER_CHUNK frame");
         return;
       }
@@ -1001,6 +1016,7 @@ export class WebRtcSwarmClient {
       try {
         completePayload = decodeInferCompletePayload(frame.payload);
       } catch {
+        this.rejectPendingInferencesNonFailover(session, "malformed INFER_COMPLETE frame");
         session.disconnect("malformed INFER_COMPLETE frame");
         return;
       }
@@ -1050,6 +1066,7 @@ export class WebRtcSwarmClient {
       try {
         errorPayload = decodeInferErrorPayload(frame.payload);
       } catch {
+        this.rejectPendingInferencesNonFailover(session, "malformed INFER_ERROR frame");
         session.disconnect("malformed INFER_ERROR frame");
         return;
       }

@@ -796,17 +796,37 @@ export function parseClientMessage(rawText: string): ParseClientMessageResult {
       return capsResult;
     }
 
-    // Cross-check advertised roles against bucketed policies and storage tier
+    // Cross-check advertised roles against bucketed policies, compute, RAM, and storage tier
     const caps = capsResult.capabilities;
-    if (
-      rolesResult.roles.includes("full-worker") &&
-      !caps.policies.acceptInference
-    ) {
-      return {
-        ok: false,
-        code: "INVALID_MESSAGE",
-        message: "full-worker role requires capabilities.policies.acceptInference=true",
-      };
+    if (rolesResult.roles.includes("full-worker")) {
+      if (!caps.policies.acceptInference) {
+        return {
+          ok: false,
+          code: "INVALID_MESSAGE",
+          message:
+            "full-worker role requires capabilities.policies.acceptInference=true",
+        };
+      }
+      if (!caps.runtime.wasm && !caps.runtime.webgpu) {
+        return {
+          ok: false,
+          code: "INVALID_MESSAGE",
+          message:
+            "full-worker role requires wasm or webgpu runtime capability",
+        };
+      }
+      if (
+        caps.memoryTier !== "4gb-8gb" &&
+        caps.memoryTier !== "8gb-plus" &&
+        !caps.isNativeBridge
+      ) {
+        return {
+          ok: false,
+          code: "INVALID_MESSAGE",
+          message:
+            "full-worker role requires sufficient memoryTier (4gb-8gb or 8gb-plus)",
+        };
+      }
     }
     if (rolesResult.roles.includes("chunk-seeder")) {
       if (!caps.policies.acceptSeeding) {

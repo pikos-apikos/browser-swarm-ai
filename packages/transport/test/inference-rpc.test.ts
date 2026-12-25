@@ -85,25 +85,39 @@ describe("@browser-swarm-ai/transport Mode A remote inference RPC", () => {
     }
   });
 
-  it("encodes and decodes a full MAX_INFER_RESPONSE_BYTES (61,440-byte) response cleanly inside the 64 KiB SCTP frame", async () => {
-    const maxOutput = "a".repeat(MAX_INFER_RESPONSE_BYTES);
-    const responseSha256 = await sha256Hex(new TextEncoder().encode(maxOutput));
-    const frame = encodeInferCompleteFrame({
-      requestId: "req-max-size",
-      modelId: "model:demo-q8",
-      modelDigest: "b".repeat(64),
-      backend: "wasm-fallback",
-      outputText: maxOutput,
-      responseSha256,
-      elapsedMs: 100,
-    });
-    const decoded = decodeFrame(frame);
-    expect(decoded.type).toBe(FrameType.INFER_COMPLETE);
-    if (decoded.type === FrameType.INFER_COMPLETE) {
-      const payload = decodeInferCompletePayload(decoded.payload);
-      expect(payload.outputText.length).toBe(MAX_INFER_RESPONSE_BYTES);
-      const check = await verifyInferenceResponseIntegrity(payload);
-      expect(check.ok).toBe(true);
+  it("encodes and decodes escaping-heavy MAX_INFER_RESPONSE_BYTES (61,440-byte) payloads (newlines, quotes, NULs) cleanly inside the 64 KiB SCTP frame", async () => {
+    for (const ch of ["a", "\n", "\"", "\u0000"]) {
+      const maxOutput = ch.repeat(MAX_INFER_RESPONSE_BYTES);
+      const responseSha256 = await sha256Hex(new TextEncoder().encode(maxOutput));
+      const frame = encodeInferCompleteFrame({
+        requestId: "req-max-size",
+        modelId: "model:demo-q8",
+        modelDigest: "b".repeat(64),
+        backend: "wasm-fallback",
+        outputText: maxOutput,
+        responseSha256,
+        elapsedMs: 100,
+      });
+      const decoded = decodeFrame(frame);
+      expect(decoded.type).toBe(FrameType.INFER_COMPLETE);
+      if (decoded.type === FrameType.INFER_COMPLETE) {
+        const payload = decodeInferCompletePayload(decoded.payload);
+        expect(payload.outputText).toBe(maxOutput);
+        const check = await verifyInferenceResponseIntegrity(payload);
+        expect(check.ok).toBe(true);
+      }
+
+      const chunkFrame = encodeInferChunkFrame({
+        requestId: "req-max-size",
+        seq: 0,
+        delta: maxOutput,
+      });
+      const decodedChunk = decodeFrame(chunkFrame);
+      expect(decodedChunk.type).toBe(FrameType.INFER_CHUNK);
+      if (decodedChunk.type === FrameType.INFER_CHUNK) {
+        const chunkPayload = decodeInferChunkPayload(decodedChunk.payload);
+        expect(chunkPayload.delta).toBe(maxOutput);
+      }
     }
   });
 
@@ -141,10 +155,24 @@ describe("@browser-swarm-ai/transport Mode A remote inference RPC", () => {
       }),
     ).toThrow(/non-empty/);
 
-    const emptyChunkBytes = new TextEncoder().encode(
-      JSON.stringify({ requestId: "req-1", seq: 0, delta: "" }),
+    // Empty raw text in binary envelope must fail closed
+    const metaBytes = new TextEncoder().encode(
+      JSON.stringify({ requestId: "req-1", seq: 0 }),
     );
-    expect(() => decodeInferChunkPayload(emptyChunkBytes)).toThrow(/empty delta/);
+    const emptyChunkEnvelope = new Uint8Array(4 + metaBytes.byteLength);
+    new DataView(emptyChunkEnvelope.buffer).setUint32(
+      0,
+      metaBytes.byteLength,
+      false,
+    );
+    emptyChunkEnvelope.set(metaBytes, 4);
+    expect(() => decodeInferChunkPayload(emptyChunkEnvelope)).toThrow(
+      /out of bounds/,
+    );
+
+    // Malformed binary envelopes must fail closed
+    expect(() => decodeInferCompletePayload(new Uint8Array([0, 0, 0, 99]))).toThrow();
+    expect(() => decodeInferErrorPayload(new TextEncoder().encode("not-json"))).toThrow();
 
     const polluted = new TextEncoder().encode(
       `{"requestId":"req-1","modelId":"model:demo","prompt":"hi","__proto__":{"polluted":true}}`,
