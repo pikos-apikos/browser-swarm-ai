@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Browser Swarm AI — Phase 1 WebRTC P2P Demo</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="container">
+      <header>
+        <h1>Browser Swarm AI — Phase 1 P2P Demo</h1>
+        <p>64 KiB SCTP-paced WebRTC DataChannels + Web Crypto SHA-256 + Quota-Checked Cache</p>
+      </header>
+
+      <section class="panel controls">
+        <label>
+          Tracker WebSocket URL
+          <input id="tracker-url" type="text" />
+        </label>
+        <label>
+          Swarm Room ID
+          <input id="room-id" type="text" />
+        </label>
+        <label>
+          Local Inference Prompt
+          <input id="prompt-input" type="text" value="Explain decentralized browser AI" />
+        </label>
+        <div class="toggles">
+          <label><input id="corrupt-toggle" type="checkbox" /> Arm Corrupt-Chunk Injection (Seeder chunk #0)</label>
+          <label><input id="fallback-toggle" type="checkbox" /> Allow Degraded HTTP Fallback</label>
+        </div>
+        <div class="buttons">
+          <button id="btn-seed" type="button">Start Seeder</button>
+          <button id="btn-download" type="button">Start Swarm Download</button>
+          <button id="btn-infer" type="button" disabled>Run Local Inference</button>
+        </div>
+      </section>
+
+      <section class="panel status-grid">
+        <div><strong>Status:</strong> <span id="status-badge">initializing</span></div>
+        <div><strong>Peer ID:</strong> <span id="peer-id">unconnected</span></div>
+        <div><strong>Cache Backend:</strong> <span id="storage-backend">detecting</span></div>
+        <div><strong>Cache Stats:</strong> <span id="cache-stats">chunks=0 bytes=0</span></div>
+        <div><strong>Transport Mode:</strong> <span id="fallback-mode">idle</span></div>
+      </section>
+
+      <section class="panel">
+        <h2>Chunk Verification Grid (8 × 64 KiB)</h2>
+        <div id="chunk-grid" class="chunk-grid"></div>
+        <p id="rejection-alert" class="alert" role="alert"></p>
+      </section>
+
+      <section class="panel">
+        <h2>Local Deterministic Inference Output</h2>
+        <pre id="inference-output">waiting for verified artifact...</pre>
+      </section>
+
+      <section class="panel two-col">
+        <div>
+          <h2>Bucketed Capabilities &amp; Roles</h2>
+          <p><strong>Roles:</strong> <span id="roles-view"></span></p>
+          <pre id="capabilities-view"></pre>
+        </div>
+        <div>
+          <h2>Artifact Manifest</h2>
+          <pre id="manifest-view"></pre>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Event Log</h2>
+        <ul id="event-log"></ul>
+      </section>
+    </main>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

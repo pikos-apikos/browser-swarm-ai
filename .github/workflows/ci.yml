@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   verify:
-    name: Specs, Typecheck, and Tests
+    name: Specs, Typecheck, Unit Tests, and Browser E2E
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -52,3 +52,9 @@ jobs:
 
       - name: Run unit tests
         run: npm test
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright 2-tab WebRTC P2P E2E
+        run: npm run test:e2e
