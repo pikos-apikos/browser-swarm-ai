@@ -16,12 +16,16 @@
     "apps/demo"
   ],
   "scripts": {
+    "build:demo": "npm run build -w @browser-swarm-ai/demo",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "vitest run",
+    "test:e2e": "npm run build:demo && playwright test --config apps/demo/playwright.config.ts",
     "spec:check": "allium check specs && allium analyse specs"
   },
   "devDependencies": {
+    "@playwright/test": "^1.59.0",
     "@types/node": "^22.15.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.8.3",
     "vitest": "^5.1.2"
   }
