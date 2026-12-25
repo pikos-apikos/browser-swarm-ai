@@ -189,4 +189,147 @@ test.describe("Real 2-Tab Browser WebRTC P2P Swarm Demo", () => {
 
     await context.close();
   });
+
+  test("Phase 2 Mode A/D/E: weak client discovers full worker via directory, runs verified remote inference over WebRTC, and fails over gracefully when worker closes", async ({
+    browser,
+  }) => {
+    const room = "model:e2e-phase2-mode-a";
+    const workerContext = await browser.newContext();
+    const clientContext = await browser.newContext();
+    const workerPage = await workerContext.newPage();
+    const clientPage = await clientContext.newPage();
+
+    const workerErrs = attachErrorCollectors(workerPage);
+    const clientErrs = attachErrorCollectors(clientPage);
+
+    const workerUrl = `${demoUrl}/?tracker=${encodeURIComponent(trackerUrl)}&room=${encodeURIComponent(room)}&ns=e2e-p2-worker`;
+    const clientUrl = `${demoUrl}/?tracker=${encodeURIComponent(trackerUrl)}&room=${encodeURIComponent(room)}&ns=e2e-p2-client`;
+
+    await workerPage.goto(workerUrl);
+    await clientPage.goto(clientUrl);
+
+    await expect(workerPage.locator("#status-badge")).toHaveText("ready");
+    await expect(clientPage.locator("#status-badge")).toHaveText("ready");
+
+    // Tab A starts as Mode D+E Full Worker + Seeder
+    await workerPage.locator("#btn-start-worker").click();
+    await expect(workerPage.locator("#status-badge")).toHaveText("worker-ready", {
+      timeout: 10_000,
+    });
+    await expect(workerPage.locator(".chunk-cell.seeded")).toHaveCount(8);
+
+    // Tab B (weak client-only) queries Mode A directory and discovers Tab A
+    await clientPage.locator("#btn-query-directory").click();
+    await expect(clientPage.locator("#directory-view")).toContainText(
+      "model:micro-q8-swarm-demo",
+      { timeout: 10_000 },
+    );
+    await expect(clientPage.locator("#directory-view")).toContainText("full-worker");
+    await expect(clientPage.locator("#directory-view")).not.toContainText("gpuVendor");
+
+    // Tab B executes remote inference served by Tab A over WebRTC DataChannel
+    await clientPage.locator("#btn-remote-infer").click();
+    await expect(clientPage.locator("#status-badge")).toHaveText("remote-verified", {
+      timeout: 15_000,
+    });
+    await expect(clientPage.locator("#remote-inference-output")).toContainText(
+      "[mode-a-remote] verified=true",
+    );
+    await expect(clientPage.locator("#remote-inference-output")).toContainText("concept=");
+
+    // Close Tab A (worker leaves) -> Tab B fails over gracefully to local fallback
+    await workerContext.close();
+
+    await clientPage.locator("#btn-remote-infer").click();
+    await expect(clientPage.locator("#status-badge")).toHaveText("fallback-verified", {
+      timeout: 15_000,
+    });
+    await expect(clientPage.locator("#remote-inference-output")).toContainText(
+      "[local-fallback]",
+    );
+
+    expect(workerErrs.consoleErrors).toEqual([]);
+    expect(workerErrs.pageErrors).toEqual([]);
+    expect(clientErrs.consoleErrors).toEqual([]);
+    expect(clientErrs.pageErrors).toEqual([]);
+
+    await clientContext.close();
+  });
+
+  test("Phase 2 security & visibility: tampered remote inference response fails closed (no silent fallback) and hidden tab demotes/re-publishes", async ({
+    browser,
+  }) => {
+    const room = "model:e2e-phase2-security";
+    const workerContext = await browser.newContext();
+    const clientContext = await browser.newContext();
+    const workerPage = await workerContext.newPage();
+    const clientPage = await clientContext.newPage();
+
+    const workerErrs = attachErrorCollectors(workerPage);
+    const clientErrs = attachErrorCollectors(clientPage);
+
+    const workerUrl = `${demoUrl}/?tracker=${encodeURIComponent(trackerUrl)}&room=${encodeURIComponent(room)}&ns=e2e-p2-sec-worker`;
+    const clientUrl = `${demoUrl}/?tracker=${encodeURIComponent(trackerUrl)}&room=${encodeURIComponent(room)}&ns=e2e-p2-sec-client`;
+
+    await workerPage.goto(workerUrl);
+    await clientPage.goto(clientUrl);
+
+    await expect(workerPage.locator("#status-badge")).toHaveText("ready");
+    await expect(clientPage.locator("#status-badge")).toHaveText("ready");
+
+    // Arm corrupt remote inference response on Tab A and start worker
+    await workerPage.locator("#corrupt-infer-toggle").check();
+    await workerPage.locator("#btn-start-worker").click();
+    await expect(workerPage.locator("#status-badge")).toHaveText("worker-ready", {
+      timeout: 10_000,
+    });
+
+    // Tab B queries directory and executes remote inference -> MUST fail closed on tampered digest
+    await clientPage.locator("#btn-query-directory").click();
+    await expect(clientPage.locator("#directory-view")).toContainText("full-worker", {
+      timeout: 10_000,
+    });
+    await clientPage.locator("#btn-remote-infer").click();
+    await expect(clientPage.locator("#status-badge")).toHaveText("remote-rejected", {
+      timeout: 15_000,
+    });
+    await expect(clientPage.locator("#rejection-alert")).toContainText(
+      "integrity check failed",
+    );
+    await expect(clientPage.locator("#remote-inference-output")).not.toContainText(
+      "[local-fallback]",
+    );
+
+    // Tab A transitions to hidden -> demotes full-worker & withdraws directory entry
+    await workerPage.locator("#btn-toggle-hidden").click();
+    await expect(workerPage.locator("#status-badge")).toHaveText("worker-demoted", {
+      timeout: 5_000,
+    });
+    await expect(workerPage.locator("#roles-view")).not.toContainText("full-worker");
+
+    await clientPage.locator("#btn-query-directory").click();
+    await expect(clientPage.locator("#directory-view")).toHaveText("[]", {
+      timeout: 5_000,
+    });
+
+    // Tab A becomes visible again -> restores full-worker & re-publishes directory entry
+    await workerPage.locator("#btn-toggle-hidden").click();
+    await expect(workerPage.locator("#status-badge")).toHaveText("worker-ready", {
+      timeout: 5_000,
+    });
+    await expect(workerPage.locator("#roles-view")).toContainText("full-worker");
+
+    await clientPage.locator("#btn-query-directory").click();
+    await expect(clientPage.locator("#directory-view")).toContainText("full-worker", {
+      timeout: 5_000,
+    });
+
+    expect(workerErrs.consoleErrors).toEqual([]);
+    expect(workerErrs.pageErrors).toEqual([]);
+    expect(clientErrs.consoleErrors).toEqual([]);
+    expect(clientErrs.pageErrors).toEqual([]);
+
+    await workerContext.close();
+    await clientContext.close();
+  });
 });

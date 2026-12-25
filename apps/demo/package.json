@@ -6,7 +6,9 @@
   "license": "MIT",
   "description": "Interactive browser WebRTC P2P swarm chunk transfer and local inference demo",
   "dependencies": {
+    "@browser-swarm-ai/capability": "0.1.0",
     "@browser-swarm-ai/protocol": "0.1.0",
+    "@browser-swarm-ai/runtime-browser": "0.1.0",
     "@browser-swarm-ai/storage": "0.1.0",
     "@browser-swarm-ai/tracker": "0.1.0",
     "@browser-swarm-ai/transport": "0.1.0"

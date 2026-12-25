@@ -1,0 +1,19 @@
+{
+  "name": "@browser-swarm-ai/capability",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Privacy-preserving browser capability probing, coarse bucketing, and active-tab deterministic role assignment",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@browser-swarm-ai/protocol": "0.1.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}

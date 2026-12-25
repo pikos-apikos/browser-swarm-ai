@@ -10,7 +10,9 @@
   },
   "workspaces": [
     "packages/protocol",
+    "packages/capability",
     "packages/storage",
+    "packages/runtime-browser",
     "packages/transport",
     "packages/tracker",
     "apps/demo"

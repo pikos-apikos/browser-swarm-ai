@@ -11,6 +11,28 @@ export {
 } from "./framing.js";
 
 export {
+  InferenceRpcError,
+  decodeInferChunkPayload,
+  decodeInferCompletePayload,
+  decodeInferErrorPayload,
+  decodeInferRequestPayload,
+  encodeInferChunkFrame,
+  encodeInferCompleteFrame,
+  encodeInferErrorFrame,
+  encodeInferRequestFrame,
+  validateInferTimeoutMs,
+  verifyInferenceResponseIntegrity,
+  type InferChunkPayload,
+  type InferCompletePayload,
+  type InferErrorPayload,
+  type InferHandlerResult,
+  type InferRequestPayload,
+  type InferenceRpcErrorCode,
+  type LocalFallbackInferenceResult,
+  type RemoteInferenceResult,
+} from "./inference-rpc.js";
+
+export {
   MultiChannelPacer,
   SctpChannelPacer,
   type DataChannelLike,
@@ -32,5 +54,8 @@ export {
 
 export {
   WebRtcSwarmClient,
+  type DirectoryEntry,
+  type DirectoryMode,
+  type DirectoryModelAnnouncement,
   type WebRtcSwarmClientOptions,
 } from "./webrtc-client.js";

@@ -9,6 +9,10 @@ export const FrameType = {
   CHUNK_REQUEST: 1,
   CHUNK_RESPONSE: 2,
   CHUNK_NOT_FOUND: 3,
+  INFER_REQUEST: 10,
+  INFER_CHUNK: 11,
+  INFER_COMPLETE: 12,
+  INFER_ERROR: 13,
 } as const;
 
 export type FrameTypeCode = (typeof FrameType)[keyof typeof FrameType];
@@ -20,15 +24,39 @@ export type SwarmFrame =
       readonly chunkIndex: number;
       readonly payload: Uint8Array;
     }
-  | { readonly type: typeof FrameType.CHUNK_NOT_FOUND; readonly chunkIndex: number };
+  | { readonly type: typeof FrameType.CHUNK_NOT_FOUND; readonly chunkIndex: number }
+  | {
+      readonly type:
+        | typeof FrameType.INFER_REQUEST
+        | typeof FrameType.INFER_CHUNK
+        | typeof FrameType.INFER_COMPLETE
+        | typeof FrameType.INFER_ERROR;
+      readonly chunkIndex: number;
+      readonly payload: Uint8Array;
+    };
+
+function hasPayload(type: FrameTypeCode): boolean {
+  return (
+    type === FrameType.CHUNK_RESPONSE ||
+    type === FrameType.INFER_REQUEST ||
+    type === FrameType.INFER_CHUNK ||
+    type === FrameType.INFER_COMPLETE ||
+    type === FrameType.INFER_ERROR
+  );
+}
 
 export function encodeFrame(frame: SwarmFrame): Uint8Array {
-  if (!Number.isSafeInteger(frame.chunkIndex) || frame.chunkIndex < 0 || frame.chunkIndex > 0xffffffff) {
+  if (
+    !Number.isSafeInteger(frame.chunkIndex) ||
+    frame.chunkIndex < 0 ||
+    frame.chunkIndex > 0xffffffff
+  ) {
     throw new Error(`invalid chunkIndex: ${frame.chunkIndex}`);
   }
 
-  const payload =
-    frame.type === FrameType.CHUNK_RESPONSE ? frame.payload : new Uint8Array(0);
+  const payload = hasPayload(frame.type)
+    ? (frame as { readonly payload: Uint8Array }).payload
+    : new Uint8Array(0);
   if (payload.byteLength > MAX_CHUNK_SIZE_BYTES) {
     throw new Error(
       `frame payload (${payload.byteLength}) exceeds MAX_CHUNK_SIZE_BYTES (${MAX_CHUNK_SIZE_BYTES})`,
@@ -89,9 +117,15 @@ export function decodeFrame(raw: ArrayBuffer | Uint8Array): SwarmFrame {
     return { type: FrameType.CHUNK_NOT_FOUND, chunkIndex };
   }
 
-  if (type === FrameType.CHUNK_RESPONSE) {
+  if (
+    type === FrameType.CHUNK_RESPONSE ||
+    type === FrameType.INFER_REQUEST ||
+    type === FrameType.INFER_CHUNK ||
+    type === FrameType.INFER_COMPLETE ||
+    type === FrameType.INFER_ERROR
+  ) {
     const payload = bytes.slice(FRAME_HEADER_BYTES);
-    return { type: FrameType.CHUNK_RESPONSE, chunkIndex, payload };
+    return { type, chunkIndex, payload };
   }
 
   throw new Error(`unknown frame type: ${type}`);
