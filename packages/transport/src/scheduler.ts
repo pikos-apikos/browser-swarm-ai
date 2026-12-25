@@ -16,6 +16,13 @@ export interface PeerChunkSource {
   disconnect(reason: string): void;
 }
 
+/**
+ * 1:1 wire mapping with `ExecutionFallbackMode` in `specs/swarm-transport-and-roles.allium`:
+ * Allium identifiers use `snake_case` (`swarm_multi_peer`, `degraded_single_peer`, `local_only`),
+ * while TypeScript wire strings use canonical kebab-case (`"swarm-multi-peer"`,
+ * `"degraded-single-peer"`, `"local-only"`), matching the same convention as `PeerRole`
+ * (`client_only` <-> `"client-only"`).
+ */
 export type FallbackMode =
   | "swarm-multi-peer"
   | "degraded-single-peer"

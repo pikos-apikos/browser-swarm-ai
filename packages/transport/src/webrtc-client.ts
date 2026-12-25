@@ -408,6 +408,8 @@ export class WebRtcSwarmClient {
           }, this.requestTimeoutMs);
           pendingRequests.set(chunkIndex, { resolve, reject, timer });
         });
+        // Prevent unhandled rejection if the channel closes while sendFrame awaits backpressure
+        responsePromise.catch(() => {});
         try {
           await pacer.sendFrame(frame);
         } catch (err) {
@@ -417,7 +419,7 @@ export class WebRtcSwarmClient {
           pendingRequests.delete(chunkIndex);
           throw err;
         }
-        return responsePromise;
+        return await responsePromise;
       },
       disconnect: (reason: string) => {
         rejectPendingRequests(reason);

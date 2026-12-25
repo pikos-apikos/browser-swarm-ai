@@ -78,7 +78,7 @@ export class SctpChannelPacer {
   private needsBackpressure(incomingFrameBytes: number): boolean {
     return (
       this.channel.bufferedAmount + incomingFrameBytes > this.maxBufferedBytes ||
-      this.channel.bufferedAmount > this.lowThresholdBytes
+      this.channel.bufferedAmount >= this.lowThresholdBytes
     );
   }
 

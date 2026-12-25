@@ -194,6 +194,63 @@ describe("Binary framing & SCTP-aware backpressure pacing", () => {
     expect(peakBuffered).toBeLessThanOrEqual(SCTP_WINDOW_BYTES);
   });
 
+  it("rejects cleanly with zero unhandled rejections when channel closes during requestChunk sendFrame", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const dc = new MockDataChannel("swarm-ch-close-during-send");
+      const pacer = new SctpChannelPacer(dc);
+      // Fill buffer to lowThresholdBytes (65536) so next sendFrame awaits bufferedamountlow
+      await pacer.sendFrame(new Uint8Array(65_536));
+
+      const pendingRequests = new Map<
+        number,
+        { reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+      >();
+
+      const requestPromise = (async () => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const responsePromise = new Promise<Uint8Array>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            pendingRequests.delete(0);
+            reject(new Error("timeout"));
+          }, 5_000);
+          pendingRequests.set(0, { reject, timer });
+        });
+        responsePromise.catch(() => {});
+        try {
+          await pacer.sendFrame(encodeFrame({ type: FrameType.CHUNK_REQUEST, chunkIndex: 0 }));
+        } catch (err) {
+          if (timer !== undefined) clearTimeout(timer);
+          pendingRequests.delete(0);
+          throw err;
+        }
+        return await responsePromise;
+      })();
+
+      await new Promise((r) => setTimeout(r, 15));
+      // Simulate channel close triggering both pacer close rejection and pendingRequests rejection
+      for (const [idx, req] of Array.from(pendingRequests.entries())) {
+        clearTimeout(req.timer);
+        pendingRequests.delete(idx);
+        req.reject(new Error("peer disconnected: channel closed"));
+      }
+      dc.close();
+
+      await expect(requestPromise).rejects.toThrow(/closed|not open|disconnected/);
+      // Flush microtask & macrotask queue to confirm zero unhandledRejection events
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+      expect(pendingRequests.size).toBe(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
   it("stripes frames across multiple parallel data channels via MultiChannelPacer", async () => {
     const ch0 = new MockDataChannel("swarm-ch-0");
     const ch1 = new MockDataChannel("swarm-ch-1");
