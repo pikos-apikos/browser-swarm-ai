@@ -1,0 +1,220 @@
+-- allium: 3
+
+-- Content-addressed artifact manifest integrity, 64 KiB chunk verification,
+-- fail-closed rejection, and bounded LoRA adapter verification hooks.
+-- Strictly zero tokenomics and zero untrusted remote code execution.
+
+config {
+    max_chunk_bytes: Integer = 65536
+    min_chunk_bytes: Integer = 1
+    sha256_hex_length: Integer = 64
+    max_adapter_rank: Integer = 256
+}
+
+enum ManifestStatus {
+    pending
+    validated
+    rejected
+}
+
+enum ChunkStatus {
+    pending
+    verified
+    rejected
+    cached
+}
+
+enum AdapterStatus {
+    pending
+    verified
+    rejected
+}
+
+actor SwarmPeer {
+    identified_by: ArtifactManifest
+}
+
+entity ArtifactManifest {
+    model_id: String
+    version: String
+    chunk_size: Integer
+    chunk_count: Integer
+    total_bytes: Integer
+    has_contiguous_indices: Boolean
+    has_valid_hashes: Boolean
+    has_safe_identifiers: Boolean
+    has_plain_structure: Boolean
+    status: ManifestStatus
+
+    chunks: ChunkRecord with manifest = this
+    adapters: AdapterRecord with manifest = this
+
+    invariant ValidatedChunkSizeBounds {
+        status != validated or (chunk_size >= config.min_chunk_bytes and chunk_size <= config.max_chunk_bytes)
+    }
+
+    invariant ValidatedManifestFailClosed {
+        status != validated or (
+            chunk_count > 0
+            and total_bytes > 0
+            and has_contiguous_indices
+            and has_valid_hashes
+            and has_safe_identifiers
+            and has_plain_structure
+        )
+    }
+}
+
+entity ChunkRecord {
+    manifest: ArtifactManifest
+    index: Integer
+    expected_size: Integer
+    expected_sha256_length: Integer
+    received_size: Integer
+    digest_matches: Boolean
+    status: ChunkStatus
+
+    invariant CachedChunkMustBeVerified {
+        status != cached or (
+            digest_matches
+            and received_size = expected_size
+            and expected_size >= config.min_chunk_bytes
+            and expected_size <= config.max_chunk_bytes
+        )
+    }
+}
+
+entity AdapterRecord {
+    manifest: ArtifactManifest
+    adapter_id: String
+    base_model_id: String
+    rank: Integer
+    sha256_length: Integer
+    has_safe_identifier: Boolean
+    shape_hash_valid: Boolean
+    eval_receipt_hash_valid: Boolean
+    status: AdapterStatus
+
+    invariant VerifiedAdapterBounds {
+        status != verified or (
+            base_model_id = manifest.model_id
+            and rank > 0
+            and rank <= config.max_adapter_rank
+            and sha256_length = config.sha256_hex_length
+            and has_safe_identifier
+            and shape_hash_valid
+            and eval_receipt_hash_valid
+        )
+    }
+}
+
+surface ArtifactVerificationBoundary {
+    facing manifest: SwarmPeer
+
+    exposes:
+        manifest.model_id
+        manifest.version
+        manifest.status
+
+    provides:
+        ManifestSubmitted(manifest)
+        for chunk in manifest.chunks:
+            ChunkReceived(chunk)
+            ChunkCacheRequested(chunk)
+        for adapter in manifest.adapters:
+            AdapterSubmitted(adapter)
+}
+
+rule ValidateManifest {
+    when: ManifestSubmitted(manifest)
+    requires: manifest.status = pending
+    requires: manifest.chunk_size >= config.min_chunk_bytes
+    requires: manifest.chunk_size <= config.max_chunk_bytes
+    requires: manifest.chunk_count > 0
+    requires: manifest.total_bytes > 0
+    requires: manifest.has_contiguous_indices
+    requires: manifest.has_valid_hashes
+    requires: manifest.has_safe_identifiers
+    requires: manifest.has_plain_structure
+    ensures: manifest.status = validated
+}
+
+rule RejectMalformedManifest {
+    when: ManifestSubmitted(manifest)
+    requires: manifest.status = pending
+    requires: manifest.chunk_size < config.min_chunk_bytes
+        or manifest.chunk_size > config.max_chunk_bytes
+        or manifest.chunk_count <= 0
+        or manifest.total_bytes <= 0
+        or not manifest.has_contiguous_indices
+        or not manifest.has_valid_hashes
+        or not manifest.has_safe_identifiers
+        or not manifest.has_plain_structure
+    ensures: manifest.status = rejected
+}
+
+rule VerifyReceivedChunk {
+    when: ChunkReceived(chunk)
+    requires: chunk.status = pending
+    requires: chunk.manifest.status = validated
+    requires: chunk.index >= 0
+    requires: chunk.index < chunk.manifest.chunk_count
+    requires: chunk.expected_size >= config.min_chunk_bytes
+    requires: chunk.expected_size <= chunk.manifest.chunk_size
+    requires: chunk.expected_sha256_length = config.sha256_hex_length
+    requires: chunk.received_size = chunk.expected_size
+    requires: chunk.digest_matches
+    ensures: chunk.status = verified
+}
+
+rule RejectCorruptedOrOversizedChunk {
+    when: ChunkReceived(chunk)
+    requires: chunk.status = pending
+    requires: chunk.manifest.status != validated
+        or chunk.index < 0
+        or chunk.index >= chunk.manifest.chunk_count
+        or chunk.expected_size < config.min_chunk_bytes
+        or chunk.expected_size > chunk.manifest.chunk_size
+        or chunk.expected_sha256_length != config.sha256_hex_length
+        or chunk.received_size != chunk.expected_size
+        or not chunk.digest_matches
+    ensures: chunk.status = rejected
+}
+
+rule CacheVerifiedChunk {
+    when: ChunkCacheRequested(chunk)
+    requires: chunk.status = verified
+    requires: chunk.digest_matches
+    requires: chunk.received_size = chunk.expected_size
+    ensures: chunk.status = cached
+}
+
+rule VerifyAdapterDescriptor {
+    when: AdapterSubmitted(adapter)
+    requires: adapter.status = pending
+    requires: adapter.manifest.status = validated
+    requires: adapter.adapter_id != ""
+    requires: adapter.base_model_id = adapter.manifest.model_id
+    requires: adapter.rank > 0
+    requires: adapter.rank <= config.max_adapter_rank
+    requires: adapter.sha256_length = config.sha256_hex_length
+    requires: adapter.has_safe_identifier
+    requires: adapter.shape_hash_valid
+    requires: adapter.eval_receipt_hash_valid
+    ensures: adapter.status = verified
+}
+
+rule RejectInvalidAdapterDescriptor {
+    when: AdapterSubmitted(adapter)
+    requires: adapter.status = pending
+    requires: adapter.manifest.status != validated
+        or adapter.adapter_id = ""
+        or adapter.base_model_id != adapter.manifest.model_id
+        or adapter.rank <= 0
+        or adapter.rank > config.max_adapter_rank
+        or adapter.sha256_length != config.sha256_hex_length
+        or not adapter.has_safe_identifier
+        or not adapter.shape_hash_valid
+        or not adapter.eval_receipt_hash_valid
+    ensures: adapter.status = rejected
+}

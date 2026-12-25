@@ -1,0 +1,266 @@
+-- allium: 3
+
+-- Peer roles, privacy-preserving bucketed capability tiers, SCTP-aware 64 KiB
+-- chunk pacing (128 KiB browser SCTP window), storage quota bounds, and
+-- degraded single-peer fallback.
+
+config {
+    sctp_window_bytes: Integer = 131072
+    max_chunk_bytes: Integer = 65536
+    buffered_amount_low_threshold_bytes: Integer = 65536
+    max_buffered_amount_bytes: Integer = 131072
+}
+
+enum PeerRole {
+    client_only
+    chunk_seeder
+    attention_host
+    expert_host
+    full_worker
+    adaptation_worker
+    coordinator
+    bridge_peer
+}
+
+enum CapabilityTier {
+    tier_minimal
+    tier_standard
+    tier_high
+    tier_dedicated
+}
+
+enum ChannelPacingState {
+    open
+    backpressured
+    closed
+}
+
+enum ExecutionFallbackMode {
+    swarm_multi_peer
+    degraded_single_peer
+    local_only
+}
+
+enum StorageAdmissionState {
+    unchecked
+    admitted
+    rejected_quota_exceeded
+}
+
+actor BrowserNode {
+    identified_by: PeerCapabilityProfile
+}
+
+entity PeerCapabilityProfile {
+    peer_id: String
+    memory_tier: CapabilityTier
+    gpu_tier: CapabilityTier
+    storage_tier: CapabilityTier
+    has_webgpu: Boolean
+    has_wasm: Boolean
+    is_native_bridge: Boolean
+    is_coordinator_enabled: Boolean
+    exposes_raw_hardware_fingerprint: Boolean
+    assigned_role: PeerRole
+    fallback_mode: ExecutionFallbackMode
+    active_peer_count: Integer
+
+    channels: SctpDataChannel with owner = this
+    quota_checks: StorageQuotaCheck with owner = this
+
+    invariant NeverExposeRawHardwareFingerprint {
+        not exposes_raw_hardware_fingerprint
+    }
+
+    invariant DegradedFallbackWhenSinglePeer {
+        active_peer_count > 1 or fallback_mode != swarm_multi_peer
+    }
+}
+
+entity SctpDataChannel {
+    owner: PeerCapabilityProfile
+    channel_id: String
+    buffered_amount_bytes: Integer
+    low_threshold_bytes: Integer
+    chunk_size_bytes: Integer
+    pacing_state: ChannelPacingState
+
+    invariant SctpChunkWithinWindow {
+        chunk_size_bytes <= config.max_chunk_bytes
+        and low_threshold_bytes <= config.sctp_window_bytes
+    }
+
+    invariant OpenChannelWithinBufferBound {
+        pacing_state != open or buffered_amount_bytes <= config.max_buffered_amount_bytes
+    }
+}
+
+entity StorageQuotaCheck {
+    owner: PeerCapabilityProfile
+    quota_bytes: Integer
+    used_bytes: Integer
+    requested_bytes: Integer
+    admission: StorageAdmissionState
+
+    invariant AdmittedWriteFitsQuota {
+        admission != admitted or (used_bytes + requested_bytes <= quota_bytes)
+    }
+}
+
+surface PeerTransportBoundary {
+    facing profile: BrowserNode
+
+    exposes:
+        profile.peer_id
+        profile.assigned_role
+        profile.fallback_mode
+
+    provides:
+        RoleSelectionRequested(profile)
+        SwarmPeerCountChanged(profile)
+        SinglePeerUnavailable(profile)
+        for channel in profile.channels:
+            ChannelBufferObserved(channel)
+            BufferedAmountLowSignaled(channel)
+            ChannelCloseRequested(channel)
+        for check in profile.quota_checks:
+            StorageWriteRequested(check)
+}
+
+rule AssignClientOnlyRole {
+    when: RoleSelectionRequested(profile)
+    requires: not profile.exposes_raw_hardware_fingerprint
+    requires: not profile.is_native_bridge
+    requires: not profile.is_coordinator_enabled
+    requires: not profile.has_webgpu
+    requires: profile.memory_tier = tier_minimal
+    ensures: profile.assigned_role = client_only
+}
+
+rule AssignChunkSeederRole {
+    when: RoleSelectionRequested(profile)
+    requires: not profile.exposes_raw_hardware_fingerprint
+    requires: not profile.is_native_bridge
+    requires: not profile.is_coordinator_enabled
+    requires: not profile.has_webgpu
+    requires: profile.memory_tier != tier_minimal
+    requires: profile.storage_tier != tier_minimal
+    ensures: profile.assigned_role = chunk_seeder
+}
+
+rule AssignAttentionHostRole {
+    when: RoleSelectionRequested(profile)
+    requires: not profile.exposes_raw_hardware_fingerprint
+    requires: not profile.is_native_bridge
+    requires: not profile.is_coordinator_enabled
+    requires: profile.has_webgpu
+    requires: profile.gpu_tier = tier_standard
+    ensures: profile.assigned_role = attention_host
+}
+
+rule AssignExpertHostRole {
+    when: RoleSelectionRequested(profile)
+    requires: not profile.exposes_raw_hardware_fingerprint
+    requires: not profile.is_native_bridge
+    requires: not profile.is_coordinator_enabled
+    requires: profile.has_wasm
+    requires: not profile.has_webgpu
+    requires: profile.memory_tier = tier_high or profile.memory_tier = tier_dedicated
+    requires: profile.storage_tier = tier_minimal
+    ensures: profile.assigned_role = expert_host
+}
+
+rule AssignFullWorkerRole {
+    when: RoleSelectionRequested(profile)
+    requires: not profile.exposes_raw_hardware_fingerprint
+    requires: not profile.is_native_bridge
+    requires: not profile.is_coordinator_enabled
+    requires: profile.has_webgpu
+    requires: profile.gpu_tier = tier_high
+    ensures: profile.assigned_role = full_worker
+}
+
+rule AssignAdaptationWorkerRole {
+    when: RoleSelectionRequested(profile)
+    requires: not profile.exposes_raw_hardware_fingerprint
+    requires: not profile.is_native_bridge
+    requires: not profile.is_coordinator_enabled
+    requires: profile.has_webgpu
+    requires: profile.gpu_tier = tier_dedicated
+    ensures: profile.assigned_role = adaptation_worker
+}
+
+rule AssignCoordinatorRole {
+    when: RoleSelectionRequested(profile)
+    requires: not profile.exposes_raw_hardware_fingerprint
+    requires: profile.is_coordinator_enabled
+    requires: not profile.is_native_bridge
+    ensures: profile.assigned_role = coordinator
+}
+
+rule AssignBridgePeerRole {
+    when: RoleSelectionRequested(profile)
+    requires: not profile.exposes_raw_hardware_fingerprint
+    requires: profile.is_native_bridge
+    ensures: profile.assigned_role = bridge_peer
+}
+
+rule TriggerSctpBackpressure {
+    when: ChannelBufferObserved(channel)
+    requires: channel.channel_id != ""
+    requires: not channel.owner.exposes_raw_hardware_fingerprint
+    requires: channel.pacing_state = open
+    requires: channel.buffered_amount_bytes > config.max_buffered_amount_bytes
+    ensures: channel.pacing_state = backpressured
+}
+
+rule ResumeSctpPacing {
+    when: BufferedAmountLowSignaled(channel)
+    requires: channel.pacing_state = backpressured
+    requires: channel.buffered_amount_bytes <= channel.low_threshold_bytes
+    requires: channel.buffered_amount_bytes <= config.max_buffered_amount_bytes
+    ensures: channel.pacing_state = open
+}
+
+rule CloseSctpChannel {
+    when: ChannelCloseRequested(channel)
+    requires: channel.pacing_state != closed
+    ensures: channel.pacing_state = closed
+}
+
+rule AdmitStorageWrite {
+    when: StorageWriteRequested(check)
+    requires: not check.owner.exposes_raw_hardware_fingerprint
+    requires: check.admission = unchecked
+    requires: check.requested_bytes > 0
+    requires: check.used_bytes + check.requested_bytes <= check.quota_bytes
+    ensures: check.admission = admitted
+}
+
+rule RejectStorageWriteOverQuota {
+    when: StorageWriteRequested(check)
+    requires: check.admission = unchecked
+    requires: check.requested_bytes <= 0 or check.used_bytes + check.requested_bytes > check.quota_bytes
+    ensures: check.admission = rejected_quota_exceeded
+}
+
+rule EnterDegradedSinglePeerFallback {
+    when: SwarmPeerCountChanged(profile)
+    requires: profile.fallback_mode = swarm_multi_peer
+    requires: profile.active_peer_count <= 1
+    ensures: profile.fallback_mode = degraded_single_peer
+}
+
+rule FallbackToLocalOnly {
+    when: SinglePeerUnavailable(profile)
+    requires: profile.fallback_mode = degraded_single_peer
+    requires: profile.active_peer_count = 0
+    ensures: profile.fallback_mode = local_only
+}
+
+rule RecoverSwarmMultiPeer {
+    when: SwarmPeerCountChanged(profile)
+    requires: profile.fallback_mode != swarm_multi_peer
+    requires: profile.active_peer_count > 1
+    ensures: profile.fallback_mode = swarm_multi_peer
+}

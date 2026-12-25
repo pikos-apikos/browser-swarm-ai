@@ -1,0 +1,43 @@
+export {
+  DEFAULT_BUFFERED_AMOUNT_LOW_THRESHOLD_BYTES,
+  MANIFEST_VERSION_1,
+  MAX_ADAPTER_RANK,
+  MAX_CHUNK_SIZE_BYTES,
+  MAX_IDENTIFIER_LENGTH,
+  MIN_CHUNK_SIZE_BYTES,
+  SCTP_WINDOW_BYTES,
+  SHA256_HEX_LENGTH,
+} from "./constants.js";
+
+export {
+  ManifestValidationError,
+  isSafeIdentifier,
+  isValidSha256Hex,
+  parseManifest,
+  safeParseManifest,
+  type AdapterDescriptor,
+  type ArtifactManifestV1,
+  type ChunkDescriptor,
+  type ManifestErrorCode,
+  type ManifestParseResult,
+} from "./manifest.js";
+
+export {
+  computeArtifactDigest,
+  sha256Hex,
+  verifyChunk,
+  type ChunkRejectionReason,
+  type ChunkVerificationResult,
+} from "./crypto.js";
+
+export {
+  detectBucketedCapabilities,
+  selectPeerRoles,
+  type BucketedCapabilities,
+  type ConcurrencyTier,
+  type GpuBufferTier,
+  type MemoryTier,
+  type PeerRole,
+  type RawCapabilitySignals,
+  type StorageTier,
+} from "./capabilities.js";

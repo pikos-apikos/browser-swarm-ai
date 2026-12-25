@@ -1,0 +1,16 @@
+{
+  "name": "@browser-swarm-ai/transport",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "SCTP-aware WebRTC data channel transport and adaptive chunk pacing",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}

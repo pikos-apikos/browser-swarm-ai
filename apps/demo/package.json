@@ -1,0 +1,11 @@
+{
+  "name": "@browser-swarm-ai/demo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Interactive browser WebRTC P2P swarm chunk transfer and local inference demo",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}

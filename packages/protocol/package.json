@@ -1,0 +1,16 @@
+{
+  "name": "@browser-swarm-ai/protocol",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Content-addressed manifests, Web Crypto SHA-256 chunk verification, and privacy-preserving capability tiers",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}
