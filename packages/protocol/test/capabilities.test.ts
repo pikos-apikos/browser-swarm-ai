@@ -129,4 +129,40 @@ describe("Privacy-preserving bucketed capabilities and peer role selection", () 
 
     expect(selectPeerRoles(caps)).toEqual(["bridge-peer", "coordinator"]);
   });
+
+  it("enforces policy-denial gates on high-spec peers and handles unknown/webnn/sab boundaries", () => {
+    const deniedHighSpec = detectBucketedCapabilities({
+      hasWebGpu: true,
+      hasWebNn: true,
+      hasWasm: true,
+      hasSharedArrayBuffer: true,
+      deviceMemoryGb: 32,
+      maxStorageBufferBindingSizeBytes: 4 * GIB,
+      storageQuotaBytes: 20 * GIB,
+      acceptSeeding: false,
+      acceptInference: false,
+      acceptAdaptation: false,
+      coordinatorEnabled: false,
+      isNativeBridge: false,
+    });
+
+    expect(deniedHighSpec.runtime).toEqual({
+      webgpu: true,
+      webnn: true,
+      wasm: true,
+      sharedArrayBuffer: true,
+    });
+    expect(selectPeerRoles(deniedHighSpec)).toEqual(["client-only"]);
+
+    // Unknown storage tier cannot become chunk-seeder even when acceptSeeding is true
+    const unknownStorage = detectBucketedCapabilities({
+      hasWebGpu: false,
+      hasWasm: true,
+      deviceMemoryGb: 2,
+      acceptSeeding: true,
+      acceptInference: false,
+    });
+    expect(unknownStorage.storageTier).toBe("unknown");
+    expect(selectPeerRoles(unknownStorage)).toEqual(["client-only"]);
+  });
 });

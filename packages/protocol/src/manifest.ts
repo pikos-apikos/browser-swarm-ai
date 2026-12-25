@@ -312,7 +312,13 @@ export function parseManifest(input: unknown): ArtifactManifestV1 {
 
   const obj = assertPlainObject(raw, "manifest", ALLOWED_MANIFEST_KEYS);
 
-  const manifestVersion = obj["manifestVersion"] ?? MANIFEST_VERSION_1;
+  const hasManifestVersion = Object.prototype.hasOwnProperty.call(
+    obj,
+    "manifestVersion",
+  );
+  const manifestVersion = hasManifestVersion
+    ? obj["manifestVersion"]
+    : MANIFEST_VERSION_1;
   if (manifestVersion !== MANIFEST_VERSION_1) {
     throw new ManifestValidationError(
       "UNSUPPORTED_VERSION",

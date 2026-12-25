@@ -78,6 +78,8 @@ entity ChunkRecord {
         status != cached or (
             digest_matches
             and received_size = expected_size
+            and index >= 0
+            and index < manifest.chunk_count
             and expected_size >= config.min_chunk_bytes
             and expected_size <= config.max_chunk_bytes
         )
@@ -91,7 +93,9 @@ entity AdapterRecord {
     rank: Integer
     sha256_length: Integer
     has_safe_identifier: Boolean
+    has_shape_hash: Boolean
     shape_hash_valid: Boolean
+    has_eval_receipt_hash: Boolean
     eval_receipt_hash_valid: Boolean
     status: AdapterStatus
 
@@ -102,8 +106,8 @@ entity AdapterRecord {
             and rank <= config.max_adapter_rank
             and sha256_length = config.sha256_hex_length
             and has_safe_identifier
-            and shape_hash_valid
-            and eval_receipt_hash_valid
+            and (not has_shape_hash or shape_hash_valid)
+            and (not has_eval_receipt_hash or eval_receipt_hash_valid)
         )
     }
 }
@@ -184,6 +188,8 @@ rule RejectCorruptedOrOversizedChunk {
 rule CacheVerifiedChunk {
     when: ChunkCacheRequested(chunk)
     requires: chunk.status = verified
+    requires: chunk.index >= 0
+    requires: chunk.index < chunk.manifest.chunk_count
     requires: chunk.digest_matches
     requires: chunk.received_size = chunk.expected_size
     ensures: chunk.status = cached
@@ -199,8 +205,8 @@ rule VerifyAdapterDescriptor {
     requires: adapter.rank <= config.max_adapter_rank
     requires: adapter.sha256_length = config.sha256_hex_length
     requires: adapter.has_safe_identifier
-    requires: adapter.shape_hash_valid
-    requires: adapter.eval_receipt_hash_valid
+    requires: not adapter.has_shape_hash or adapter.shape_hash_valid
+    requires: not adapter.has_eval_receipt_hash or adapter.eval_receipt_hash_valid
     ensures: adapter.status = verified
 }
 
@@ -214,7 +220,7 @@ rule RejectInvalidAdapterDescriptor {
         or adapter.rank > config.max_adapter_rank
         or adapter.sha256_length != config.sha256_hex_length
         or not adapter.has_safe_identifier
-        or not adapter.shape_hash_valid
-        or not adapter.eval_receipt_hash_valid
+        or (adapter.has_shape_hash and not adapter.shape_hash_valid)
+        or (adapter.has_eval_receipt_hash and not adapter.eval_receipt_hash_valid)
     ensures: adapter.status = rejected
 }

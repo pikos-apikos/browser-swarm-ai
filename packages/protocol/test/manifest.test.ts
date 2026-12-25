@@ -78,6 +78,50 @@ describe("parseManifest / safeParseManifest", () => {
       shapeHash: HASH_D,
       evalReceiptHash: HASH_A,
     });
+
+    // Optional shapeHash and evalReceiptHash may be omitted cleanly
+    const omittedHooks = parseManifest({
+      ...makeValidManifest(),
+      adapters: [
+        {
+          adapterId: "lora:minimal-v1",
+          baseModelId: "model:qwen-small-q4",
+          sha256: HASH_C,
+          rank: 8,
+        },
+      ],
+    });
+    expect(omittedHooks.adapters?.[0]).toEqual({
+      adapterId: "lora:minimal-v1",
+      baseModelId: "model:qwen-small-q4",
+      sha256: HASH_C,
+      rank: 8,
+    });
+    expect(omittedHooks.adapters?.[0]?.shapeHash).toBeUndefined();
+    expect(omittedHooks.adapters?.[0]?.evalReceiptHash).toBeUndefined();
+  });
+
+  it("rejects explicit null or invalid manifestVersion fail-closed", () => {
+    for (const badVersion of [null, undefined, 1, "2", ""]) {
+      const res = safeParseManifest({
+        ...makeValidManifest(),
+        manifestVersion: badVersion,
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error.code).toBe("UNSUPPORTED_VERSION");
+      }
+    }
+
+    const jsonNullVersion = JSON.stringify({
+      ...makeValidManifest(),
+      manifestVersion: null,
+    });
+    const jsonRes = safeParseManifest(jsonNullVersion);
+    expect(jsonRes.ok).toBe(false);
+    if (!jsonRes.ok) {
+      expect(jsonRes.error.code).toBe("UNSUPPORTED_VERSION");
+    }
   });
 
   it("rejects adapters with mismatched baseModelId, duplicate IDs, or invalid rank/hashes", () => {

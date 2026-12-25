@@ -1,8 +1,14 @@
 import { MAX_CHUNK_SIZE_BYTES, MIN_CHUNK_SIZE_BYTES } from "./constants.js";
-import { isValidSha256Hex, type ChunkDescriptor } from "./manifest.js";
+import {
+  isValidSha256Hex,
+  type ArtifactManifestV1,
+  type ChunkDescriptor,
+} from "./manifest.js";
 
 export type ChunkRejectionReason =
+  | "INVALID_MAX_CHUNK_SIZE"
   | "INVALID_EXPECTED_DESCRIPTOR"
+  | "CHUNK_INDEX_OUT_OF_RANGE"
   | "CHUNK_OVERSIZED"
   | "SIZE_MISMATCH"
   | "DIGEST_MISMATCH";
@@ -77,13 +83,28 @@ export async function sha256Hex(
 
 /**
  * Verifies a received chunk against its manifest descriptor before caching or assembly.
- * Fails closed on oversized chunks, byte-length mismatches, invalid descriptors, or hash mismatches.
+ * Fails closed on invalid maxChunkSize, oversized chunks, byte-length mismatches,
+ * invalid descriptors, or hash mismatches.
  */
 export async function verifyChunk(
   data: Uint8Array,
   expected: ChunkDescriptor,
   maxChunkSize: number = MAX_CHUNK_SIZE_BYTES,
 ): Promise<ChunkVerificationResult> {
+  if (
+    typeof maxChunkSize !== "number" ||
+    !Number.isFinite(maxChunkSize) ||
+    !Number.isSafeInteger(maxChunkSize) ||
+    maxChunkSize < MIN_CHUNK_SIZE_BYTES
+  ) {
+    return {
+      ok: false,
+      index: expected.index,
+      reason: "INVALID_MAX_CHUNK_SIZE",
+      expectedSha256: expected.sha256,
+    };
+  }
+
   const effectiveMax = Math.min(maxChunkSize, MAX_CHUNK_SIZE_BYTES);
 
   if (
@@ -91,7 +112,7 @@ export async function verifyChunk(
     expected.index < 0 ||
     !Number.isSafeInteger(expected.size) ||
     expected.size < MIN_CHUNK_SIZE_BYTES ||
-    expected.size > effectiveMax ||
+    !(expected.size <= effectiveMax) ||
     !isValidSha256Hex(expected.sha256)
   ) {
     return {
@@ -102,7 +123,7 @@ export async function verifyChunk(
     };
   }
 
-  if (data.byteLength > effectiveMax) {
+  if (!(data.byteLength <= effectiveMax)) {
     return {
       ok: false,
       index: expected.index,
@@ -137,6 +158,48 @@ export async function verifyChunk(
     size: expected.size,
     sha256: actualSha256,
   };
+}
+
+/**
+ * Verifies a received chunk against a validated `ArtifactManifestV1` by index.
+ * Enforces `0 <= chunkIndex < manifest.chunks.length` and `manifest.chunkSize <= MAX_CHUNK_SIZE_BYTES`
+ * before delegating to `verifyChunk`.
+ */
+export async function verifyManifestChunk(
+  manifest: ArtifactManifestV1,
+  chunkIndex: number,
+  data: Uint8Array | ArrayBuffer,
+): Promise<ChunkVerificationResult> {
+  if (
+    typeof chunkIndex !== "number" ||
+    !Number.isSafeInteger(chunkIndex) ||
+    chunkIndex < 0 ||
+    chunkIndex >= manifest.chunks.length
+  ) {
+    return {
+      ok: false,
+      index: chunkIndex,
+      reason: "CHUNK_INDEX_OUT_OF_RANGE",
+      expectedSha256: "",
+    };
+  }
+
+  const descriptor = manifest.chunks[chunkIndex]!;
+  if (
+    !Number.isSafeInteger(manifest.chunkSize) ||
+    manifest.chunkSize < MIN_CHUNK_SIZE_BYTES ||
+    manifest.chunkSize > MAX_CHUNK_SIZE_BYTES
+  ) {
+    return {
+      ok: false,
+      index: chunkIndex,
+      reason: "INVALID_MAX_CHUNK_SIZE",
+      expectedSha256: descriptor.sha256,
+    };
+  }
+
+  const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
+  return verifyChunk(bytes, descriptor, manifest.chunkSize);
 }
 
 /**

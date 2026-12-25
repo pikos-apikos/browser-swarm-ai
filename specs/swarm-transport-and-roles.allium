@@ -1,32 +1,36 @@
 -- allium: 3
 
--- Peer roles, privacy-preserving bucketed capability tiers, SCTP-aware 64 KiB
--- chunk pacing (128 KiB browser SCTP window), storage quota bounds, and
--- degraded single-peer fallback.
+-- Composable peer roles, user consent policies, privacy-preserving bucketed
+-- capability tiers, SCTP-aware 64 KiB chunk pacing (128 KiB browser SCTP
+-- window), storage quota bounds, and degraded single-peer fallback.
 
 config {
     sctp_window_bytes: Integer = 131072
     max_chunk_bytes: Integer = 65536
     buffered_amount_low_threshold_bytes: Integer = 65536
-    max_buffered_amount_bytes: Integer = 131072
 }
 
-enum PeerRole {
-    client_only
-    chunk_seeder
-    attention_host
-    expert_host
-    full_worker
-    adaptation_worker
-    coordinator
-    bridge_peer
+enum MemoryTier {
+    lt_2gb
+    tier_2gb_4gb
+    tier_4gb_8gb
+    tier_8gb_plus
+    unknown
 }
 
-enum CapabilityTier {
-    tier_minimal
-    tier_standard
-    tier_high
-    tier_dedicated
+enum GpuBufferTier {
+    none
+    lt_256mb
+    tier_256mb_1gb
+    tier_1gb_plus
+}
+
+enum StorageTier {
+    lt_512mb
+    tier_512mb_2gb
+    tier_2gb_8gb
+    tier_8gb_plus
+    unknown
 }
 
 enum ChannelPacingState {
@@ -53,15 +57,28 @@ actor BrowserNode {
 
 entity PeerCapabilityProfile {
     peer_id: String
-    memory_tier: CapabilityTier
-    gpu_tier: CapabilityTier
-    storage_tier: CapabilityTier
+    memory_tier: MemoryTier
+    gpu_buffer_tier: GpuBufferTier
+    storage_tier: StorageTier
     has_webgpu: Boolean
     has_wasm: Boolean
     is_native_bridge: Boolean
     is_coordinator_enabled: Boolean
+    accept_seeding: Boolean
+    accept_inference: Boolean
+    accept_adaptation: Boolean
     exposes_raw_hardware_fingerprint: Boolean
-    assigned_role: PeerRole
+
+    -- Composable peer roles (aligned 1-to-1 with PROTOCOL.md §4 and selectPeerRoles)
+    role_client_only: Boolean
+    role_chunk_seeder: Boolean
+    role_attention_host: Boolean
+    role_expert_host: Boolean
+    role_full_worker: Boolean
+    role_adaptation_worker: Boolean
+    role_coordinator: Boolean
+    role_bridge_peer: Boolean
+
     fallback_mode: ExecutionFallbackMode
     active_peer_count: Integer
 
@@ -70,6 +87,16 @@ entity PeerCapabilityProfile {
 
     invariant NeverExposeRawHardwareFingerprint {
         not exposes_raw_hardware_fingerprint
+    }
+
+    invariant ContributingRolesRequireConsent {
+        (not role_chunk_seeder or accept_seeding)
+        and (not role_attention_host or accept_inference)
+        and (not role_expert_host or accept_inference)
+        and (not role_full_worker or accept_inference)
+        and (not role_adaptation_worker or accept_adaptation)
+        and (not role_coordinator or is_coordinator_enabled)
+        and (not role_bridge_peer or is_native_bridge)
     }
 
     invariant DegradedFallbackWhenSinglePeer {
@@ -81,17 +108,21 @@ entity SctpDataChannel {
     owner: PeerCapabilityProfile
     channel_id: String
     buffered_amount_bytes: Integer
+    pending_frame_bytes: Integer
     low_threshold_bytes: Integer
     chunk_size_bytes: Integer
     pacing_state: ChannelPacingState
 
     invariant SctpChunkWithinWindow {
-        chunk_size_bytes <= config.max_chunk_bytes
+        chunk_size_bytes >= 1
+        and chunk_size_bytes <= config.max_chunk_bytes
+        and low_threshold_bytes >= 1
+        and low_threshold_bytes <= config.buffered_amount_low_threshold_bytes
         and low_threshold_bytes <= config.sctp_window_bytes
     }
 
     invariant OpenChannelWithinBufferBound {
-        pacing_state != open or buffered_amount_bytes <= config.max_buffered_amount_bytes
+        pacing_state != open or buffered_amount_bytes <= config.sctp_window_bytes
     }
 }
 
@@ -112,105 +143,130 @@ surface PeerTransportBoundary {
 
     exposes:
         profile.peer_id
-        profile.assigned_role
+        profile.role_client_only
+        profile.role_chunk_seeder
+        profile.role_attention_host
+        profile.role_expert_host
+        profile.role_full_worker
+        profile.role_adaptation_worker
+        profile.role_coordinator
+        profile.role_bridge_peer
         profile.fallback_mode
 
     provides:
-        RoleSelectionRequested(profile)
+        BridgeRoleEvaluationRequested(profile)
+        CoordinatorRoleEvaluationRequested(profile)
+        ChunkSeederEvaluationRequested(profile)
+        AttentionHostEvaluationRequested(profile)
+        ExpertHostEvaluationRequested(profile)
+        FullWorkerEvaluationRequested(profile)
+        AdaptationWorkerEvaluationRequested(profile)
+        ClientOnlyFallbackRequested(profile)
         SwarmPeerCountChanged(profile)
         SinglePeerUnavailable(profile)
         for channel in profile.channels:
-            ChannelBufferObserved(channel)
+            ChannelEnqueueChecked(channel)
             BufferedAmountLowSignaled(channel)
             ChannelCloseRequested(channel)
         for check in profile.quota_checks:
             StorageWriteRequested(check)
 }
 
-rule AssignClientOnlyRole {
-    when: RoleSelectionRequested(profile)
-    requires: not profile.exposes_raw_hardware_fingerprint
-    requires: not profile.is_native_bridge
-    requires: not profile.is_coordinator_enabled
-    requires: not profile.has_webgpu
-    requires: profile.memory_tier = tier_minimal
-    ensures: profile.assigned_role = client_only
-}
-
-rule AssignChunkSeederRole {
-    when: RoleSelectionRequested(profile)
-    requires: not profile.exposes_raw_hardware_fingerprint
-    requires: not profile.is_native_bridge
-    requires: not profile.is_coordinator_enabled
-    requires: not profile.has_webgpu
-    requires: profile.memory_tier != tier_minimal
-    requires: profile.storage_tier != tier_minimal
-    ensures: profile.assigned_role = chunk_seeder
-}
-
-rule AssignAttentionHostRole {
-    when: RoleSelectionRequested(profile)
-    requires: not profile.exposes_raw_hardware_fingerprint
-    requires: not profile.is_native_bridge
-    requires: not profile.is_coordinator_enabled
-    requires: profile.has_webgpu
-    requires: profile.gpu_tier = tier_standard
-    ensures: profile.assigned_role = attention_host
-}
-
-rule AssignExpertHostRole {
-    when: RoleSelectionRequested(profile)
-    requires: not profile.exposes_raw_hardware_fingerprint
-    requires: not profile.is_native_bridge
-    requires: not profile.is_coordinator_enabled
-    requires: profile.has_wasm
-    requires: not profile.has_webgpu
-    requires: profile.memory_tier = tier_high or profile.memory_tier = tier_dedicated
-    requires: profile.storage_tier = tier_minimal
-    ensures: profile.assigned_role = expert_host
-}
-
-rule AssignFullWorkerRole {
-    when: RoleSelectionRequested(profile)
-    requires: not profile.exposes_raw_hardware_fingerprint
-    requires: not profile.is_native_bridge
-    requires: not profile.is_coordinator_enabled
-    requires: profile.has_webgpu
-    requires: profile.gpu_tier = tier_high
-    ensures: profile.assigned_role = full_worker
-}
-
-rule AssignAdaptationWorkerRole {
-    when: RoleSelectionRequested(profile)
-    requires: not profile.exposes_raw_hardware_fingerprint
-    requires: not profile.is_native_bridge
-    requires: not profile.is_coordinator_enabled
-    requires: profile.has_webgpu
-    requires: profile.gpu_tier = tier_dedicated
-    ensures: profile.assigned_role = adaptation_worker
-}
-
-rule AssignCoordinatorRole {
-    when: RoleSelectionRequested(profile)
-    requires: not profile.exposes_raw_hardware_fingerprint
-    requires: profile.is_coordinator_enabled
-    requires: not profile.is_native_bridge
-    ensures: profile.assigned_role = coordinator
-}
-
-rule AssignBridgePeerRole {
-    when: RoleSelectionRequested(profile)
+rule EnableBridgePeerRole {
+    when: BridgeRoleEvaluationRequested(profile)
     requires: not profile.exposes_raw_hardware_fingerprint
     requires: profile.is_native_bridge
-    ensures: profile.assigned_role = bridge_peer
+    ensures: profile.role_bridge_peer = true
+    ensures: profile.role_client_only = false
+}
+
+rule EnableCoordinatorRole {
+    when: CoordinatorRoleEvaluationRequested(profile)
+    requires: not profile.exposes_raw_hardware_fingerprint
+    requires: profile.is_coordinator_enabled
+    ensures: profile.role_coordinator = true
+    ensures: profile.role_client_only = false
+}
+
+rule EnableChunkSeederRole {
+    when: ChunkSeederEvaluationRequested(profile)
+    requires: not profile.exposes_raw_hardware_fingerprint
+    requires: profile.accept_seeding
+    requires: profile.storage_tier = tier_512mb_2gb
+        or profile.storage_tier = tier_2gb_8gb
+        or profile.storage_tier = tier_8gb_plus
+    ensures: profile.role_chunk_seeder = true
+    ensures: profile.role_client_only = false
+}
+
+rule EnableAttentionHostRole {
+    when: AttentionHostEvaluationRequested(profile)
+    requires: not profile.exposes_raw_hardware_fingerprint
+    requires: profile.accept_inference
+    requires: profile.has_webgpu
+    requires: profile.gpu_buffer_tier = tier_256mb_1gb
+        or profile.gpu_buffer_tier = tier_1gb_plus
+    ensures: profile.role_attention_host = true
+    ensures: profile.role_client_only = false
+}
+
+rule EnableExpertHostRole {
+    when: ExpertHostEvaluationRequested(profile)
+    requires: not profile.exposes_raw_hardware_fingerprint
+    requires: profile.accept_inference
+    requires: profile.has_wasm
+    requires: profile.memory_tier = tier_4gb_8gb
+        or profile.memory_tier = tier_8gb_plus
+        or profile.is_native_bridge
+    ensures: profile.role_expert_host = true
+    ensures: profile.role_client_only = false
+}
+
+rule EnableFullWorkerRole {
+    when: FullWorkerEvaluationRequested(profile)
+    requires: not profile.exposes_raw_hardware_fingerprint
+    requires: profile.accept_inference
+    requires: profile.has_webgpu
+    requires: profile.gpu_buffer_tier = tier_1gb_plus
+    requires: profile.memory_tier = tier_8gb_plus
+    ensures: profile.role_full_worker = true
+    ensures: profile.role_client_only = false
+}
+
+rule EnableAdaptationWorkerRole {
+    when: AdaptationWorkerEvaluationRequested(profile)
+    requires: not profile.exposes_raw_hardware_fingerprint
+    requires: profile.accept_adaptation
+    requires: profile.has_webgpu
+    requires: profile.gpu_buffer_tier = tier_1gb_plus
+    requires: profile.memory_tier = tier_8gb_plus
+    ensures: profile.role_adaptation_worker = true
+    ensures: profile.role_client_only = false
+}
+
+rule DefaultToClientOnlyRole {
+    when: ClientOnlyFallbackRequested(profile)
+    requires: not profile.exposes_raw_hardware_fingerprint
+    requires: not profile.role_bridge_peer
+    requires: not profile.role_coordinator
+    requires: not profile.role_chunk_seeder
+    requires: not profile.role_attention_host
+    requires: not profile.role_expert_host
+    requires: not profile.role_full_worker
+    requires: not profile.role_adaptation_worker
+    ensures: profile.role_client_only = true
 }
 
 rule TriggerSctpBackpressure {
-    when: ChannelBufferObserved(channel)
+    when: ChannelEnqueueChecked(channel)
     requires: channel.channel_id != ""
     requires: not channel.owner.exposes_raw_hardware_fingerprint
     requires: channel.pacing_state = open
-    requires: channel.buffered_amount_bytes > config.max_buffered_amount_bytes
+    requires: channel.pending_frame_bytes >= 1
+    requires: channel.pending_frame_bytes <= config.max_chunk_bytes
+    requires: channel.buffered_amount_bytes <= config.sctp_window_bytes
+    requires: channel.buffered_amount_bytes + channel.pending_frame_bytes > config.sctp_window_bytes
+        or channel.buffered_amount_bytes >= channel.low_threshold_bytes
     ensures: channel.pacing_state = backpressured
 }
 
@@ -218,7 +274,7 @@ rule ResumeSctpPacing {
     when: BufferedAmountLowSignaled(channel)
     requires: channel.pacing_state = backpressured
     requires: channel.buffered_amount_bytes <= channel.low_threshold_bytes
-    requires: channel.buffered_amount_bytes <= config.max_buffered_amount_bytes
+    requires: channel.buffered_amount_bytes <= config.sctp_window_bytes
     ensures: channel.pacing_state = open
 }
 

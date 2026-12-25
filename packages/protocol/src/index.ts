@@ -26,6 +26,7 @@ export {
   computeArtifactDigest,
   sha256Hex,
   verifyChunk,
+  verifyManifestChunk,
   type ChunkRejectionReason,
   type ChunkVerificationResult,
 } from "./crypto.js";
