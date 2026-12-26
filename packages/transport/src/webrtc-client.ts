@@ -152,7 +152,7 @@ interface RemotePeerSession extends PeerChunkSource {
   >;
   readonly pendingInferences: Map<string, PendingInferCall>;
   readonly readyPromise: Promise<void>;
-  markReady: () => void;
+  notifyConnected: () => void;
   rejectPendingRequests: (reason: string) => void;
 }
 
@@ -195,6 +195,8 @@ export class WebRtcSwarmClient {
   }> = [];
   private ws: WebSocket | null = null;
   private localPeerId: string | null = null;
+  private closed = false;
+  private readonly peerWaiters: Array<() => void> = [];
   private corruptChunkOnceIndex: number | null = null;
   private corruptInferenceOnce = false;
   private inferSeqCounter = 0;
@@ -238,15 +240,24 @@ export class WebRtcSwarmClient {
   }
 
   public async connect(): Promise<string> {
+    if (this.closed) {
+      throw new Error("swarm client is closed");
+    }
     if (this.ws) {
       throw new Error("swarm client is already connected");
     }
 
     const ownedChunks: number[] = [];
     for (const c of this.options.manifest.chunks) {
+      if (this.closed) {
+        throw new Error("swarm client is closed");
+      }
       if (await this.options.store.hasChunk(this.artId, c.index)) {
         ownedChunks.push(c.index);
       }
+    }
+    if (this.closed) {
+      throw new Error("swarm client is closed");
     }
 
     return new Promise<string>((resolve, reject) => {
@@ -257,13 +268,15 @@ export class WebRtcSwarmClient {
       const failConnect = (reason: string) => {
         if (!settled) {
           settled = true;
-          this.ws = null;
+          if (this.ws === ws) {
+            this.ws = null;
+          }
           reject(new Error(reason));
         }
       };
 
       ws.addEventListener("error", () => {
-        failConnect("WebSocket tracker connection error");
+        failConnect(this.closed ? "client closed" : "WebSocket tracker connection error");
       });
 
       ws.addEventListener("close", () => {
@@ -271,10 +284,13 @@ export class WebRtcSwarmClient {
           clearTimeout(q.timer);
           q.reject(new Error("tracker connection closed"));
         }
-        failConnect("WebSocket tracker closed before welcome");
+        failConnect(this.closed ? "client closed" : "WebSocket tracker closed before welcome");
       });
 
       ws.addEventListener("message", (evt) => {
+        if (this.closed) {
+          return;
+        }
         let parsed: unknown;
         try {
           parsed = JSON.parse(String(evt.data)) as unknown;
@@ -366,21 +382,45 @@ export class WebRtcSwarmClient {
     });
   }
 
+  private wakePeerWaiters(): void {
+    for (const wake of this.peerWaiters.splice(0)) {
+      wake();
+    }
+  }
+
   public async waitForPeers(minPeers = 1, timeoutMs = 10_000): Promise<string[]> {
     const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
+    while (!this.closed) {
       const open = this.getConnectedPeerIds();
       if (open.length >= minPeers) {
         return open;
       }
-      await new Promise((r) => setTimeout(r, 50));
+      const remainingMs = timeoutMs - (Date.now() - start);
+      if (remainingMs <= 0) {
+        return open;
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          const idx = this.peerWaiters.indexOf(wake);
+          if (idx !== -1) {
+            this.peerWaiters.splice(idx, 1);
+          }
+          resolve();
+        }, Math.min(50, remainingMs));
+        const wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        this.peerWaiters.push(wake);
+      });
     }
-    return this.getConnectedPeerIds();
+    return [];
   }
 
   public async downloadArtifact(
     params: {
       readonly fallbackFetchChunk?: (chunkIndex: number) => Promise<Uint8Array>;
+      readonly signal?: AbortSignal;
       readonly onChunkVerified?: (event: ChunkVerifiedEvent) => void;
       readonly onCorruptChunkRejected?: (event: CorruptChunkEvent) => void;
       readonly onFallbackModeChange?: (mode: FallbackMode) => void;
@@ -393,6 +433,7 @@ export class WebRtcSwarmClient {
       ...(params.fallbackFetchChunk
         ? { fallbackFetchChunk: params.fallbackFetchChunk }
         : {}),
+      ...(params.signal ? { signal: params.signal } : {}),
       ...(params.onChunkVerified
         ? { onChunkVerified: params.onChunkVerified }
         : {}),
@@ -532,6 +573,8 @@ export class WebRtcSwarmClient {
   }
 
   public close(): void {
+    this.closed = true;
+    this.wakePeerWaiters();
     for (const q of this.pendingDirectoryQueries.splice(0)) {
       clearTimeout(q.timer);
       q.reject(new Error("client closed"));
@@ -572,6 +615,9 @@ export class WebRtcSwarmClient {
   }
 
   private async handleTrackerMessage(msg: TrackerServerMsg): Promise<void> {
+    if (this.closed) {
+      return;
+    }
     if (msg.type === "directory_list") {
       const waiter = this.pendingDirectoryQueries.shift();
       if (waiter) {
@@ -642,7 +688,7 @@ export class WebRtcSwarmClient {
   }
 
   private async ensurePeerConnection(summary: TrackerPeerSummary): Promise<void> {
-    if (!this.localPeerId || summary.peerId === this.localPeerId) {
+    if (this.closed || !this.localPeerId || summary.peerId === this.localPeerId) {
       return;
     }
     let session = this.peers.get(summary.peerId);
@@ -706,11 +752,22 @@ export class WebRtcSwarmClient {
     >();
     const pendingInferences = new Map<string, PendingInferCall>();
     let disconnected = false;
+    let connectedNotified = false;
 
     let markReady = () => {};
     const readyPromise = new Promise<void>((resolve) => {
       markReady = resolve;
     });
+
+    const notifyConnected = () => {
+      if (this.closed || connectedNotified || disconnected) {
+        return;
+      }
+      connectedNotified = true;
+      markReady();
+      this.wakePeerWaiters();
+      this.options.onPeerConnected?.(peerId);
+    };
 
     const rejectPendingRequests = (reason: string) => {
       for (const [idx, req] of Array.from(pendingRequests.entries())) {
@@ -740,7 +797,7 @@ export class WebRtcSwarmClient {
       pendingRequests,
       pendingInferences,
       readyPromise,
-      markReady,
+      notifyConnected,
       rejectPendingRequests,
       isOpen: () => !disconnected && pacer.getOpenChannelCount() > 0,
       hasChunk: (idx: number) => availableChunks.has(idx),
@@ -840,17 +897,25 @@ export class WebRtcSwarmClient {
     session.pacer.addChannel(channelLike);
 
     dc.addEventListener("open", () => {
-      session.markReady();
-      this.options.onPeerConnected?.(session.peerId);
+      if (this.closed) {
+        return;
+      }
+      session.notifyConnected();
     });
 
     dc.addEventListener("close", () => {
+      if (this.closed) {
+        return;
+      }
       if (session.pacer.getOpenChannelCount() === 0) {
         session.disconnect("all data channels closed");
       }
     });
 
     dc.addEventListener("message", (evt) => {
+      if (this.closed) {
+        return;
+      }
       this.handleChannelMessage(session, evt.data).catch(() => {
         // Guard against unhandled rejections during teardown
       });

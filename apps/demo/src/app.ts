@@ -8,6 +8,7 @@ import {
 import {
   isSafeIdentifier,
   sha256Hex,
+  verifyManifestChunk,
   type ArtifactManifestV1,
 } from "@browser-swarm-ai/protocol";
 import {
@@ -23,6 +24,7 @@ import {
 import {
   WebRtcSwarmClient,
   assembleVerifiedArtifact,
+  downloadVerifiedArtifact,
   type DirectoryEntry,
   type DirectoryMode,
 } from "@browser-swarm-ai/transport";
@@ -62,6 +64,62 @@ function resolveSafeFallbackBase(rawFallback: string | null): string {
   return defaultBase;
 }
 
+function resolveStoreNamespace(rawNs: string | null): string {
+  if (rawNs && isSafeIdentifier(rawNs)) {
+    return rawNs;
+  }
+  const storageKey = "bsa-demo-ns";
+  try {
+    const existing = window.sessionStorage.getItem(storageKey);
+    if (existing && isSafeIdentifier(existing)) {
+      return existing;
+    }
+    const generated = `bsa-demo-${Math.random().toString(16).slice(2, 10)}`;
+    window.sessionStorage.setItem(storageKey, generated);
+    return generated;
+  } catch {
+    return `bsa-demo-${Math.random().toString(16).slice(2, 10)}`;
+  }
+}
+
+function validateTrackerUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "Tracker WebSocket URL is required (expected ws:// or wss:// URL).";
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return "Invalid Tracker WebSocket URL: must be a full ws:// or wss:// URL.";
+  }
+  if (
+    (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") ||
+    !parsed.hostname
+  ) {
+    return "Invalid Tracker WebSocket URL: protocol must be ws:// or wss://.";
+  }
+  return null;
+}
+
+function validateRoomId(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "Swarm Room ID is required.";
+  }
+  if (!isSafeIdentifier(trimmed)) {
+    return "Invalid Swarm Room ID: use alphanumeric characters, ':', '.', '_', or '-'.";
+  }
+  return null;
+}
+
+function validatePrompt(raw: string): string | null {
+  if (!raw.trim()) {
+    return "Inference prompt cannot be empty.";
+  }
+  return null;
+}
+
 function deriveDirectoryModes(
   profile: DetectedCapabilityProfile,
 ): readonly DirectoryMode[] {
@@ -83,11 +141,7 @@ const rawRoom = params.get("room");
 const defaultRoomId =
   rawRoom && isSafeIdentifier(rawRoom) ? rawRoom : DEMO_MODEL_ID;
 const defaultFallbackBase = resolveSafeFallbackBase(params.get("fallback"));
-const rawNs = params.get("ns");
-const storeNamespace =
-  rawNs && isSafeIdentifier(rawNs)
-    ? rawNs
-    : `bsa-demo-${Math.random().toString(16).slice(2, 10)}`;
+const storeNamespace = resolveStoreNamespace(params.get("ns"));
 
 const trackerInput = byId<HTMLInputElement>("tracker-url");
 const roomInput = byId<HTMLInputElement>("room-id");
@@ -103,6 +157,8 @@ const btnStartWorker = byId<HTMLButtonElement>("btn-start-worker");
 const btnToggleHidden = byId<HTMLButtonElement>("btn-toggle-hidden");
 const btnQueryDirectory = byId<HTMLButtonElement>("btn-query-directory");
 const btnRemoteInfer = byId<HTMLButtonElement>("btn-remote-infer");
+const btnStop = byId<HTMLButtonElement>("btn-stop");
+const btnClearCache = byId<HTMLButtonElement>("btn-clear-cache");
 
 const statusBadge = byId<HTMLElement>("status-badge");
 const peerIdEl = byId<HTMLElement>("peer-id");
@@ -119,6 +175,7 @@ const chunkGrid = byId<HTMLElement>("chunk-grid");
 const inferenceOutputEl = byId<HTMLElement>("inference-output");
 const remoteInferenceOutputEl = byId<HTMLElement>("remote-inference-output");
 const rejectionAlertEl = byId<HTMLElement>("rejection-alert");
+const validationErrorEl = byId<HTMLElement>("validation-error");
 const logListEl = byId<HTMLElement>("event-log");
 
 trackerInput.value = defaultTrackerUrl;
@@ -136,14 +193,85 @@ let discoveredEntries: readonly DirectoryEntry[] = [];
 let assembledBytes: Uint8Array | null = null;
 const chunkCells: HTMLElement[] = [];
 
+let sessionGeneration = 0;
+let activeAbortController: AbortController | null = null;
+let activeOperationPromise: Promise<void> = Promise.resolve();
+
+function isCurrent(gen: number): boolean {
+  return gen === sessionGeneration;
+}
+
 function appendLog(message: string): void {
   const li = document.createElement("li");
   li.textContent = `${new Date().toISOString().slice(11, 23)} ${message}`;
   logListEl.appendChild(li);
+  logListEl.scrollTop = logListEl.scrollHeight;
 }
 
 function setStatus(text: string): void {
   statusBadge.textContent = text;
+}
+
+function setValidationError(message: string): void {
+  validationErrorEl.className = "alert";
+  validationErrorEl.textContent = message;
+}
+
+function setRejectionAlert(
+  message: string,
+  severity: "error" | "info" = "error",
+): void {
+  rejectionAlertEl.className = severity === "info" ? "alert info" : "alert";
+  rejectionAlertEl.textContent = message;
+}
+
+function setPrimaryActionsDisabled(disabled: boolean): void {
+  btnSeed.disabled = disabled;
+  btnDownload.disabled = disabled;
+  btnStartWorker.disabled = disabled;
+}
+
+function disconnectActiveClient(): void {
+  if (heartbeatInterval !== null) {
+    clearInterval(heartbeatInterval);
+    heartbeatInterval = null;
+  }
+  workerStarted = false;
+  if (client) {
+    const closing = client;
+    client = null;
+    closing.close();
+  }
+  peerIdEl.textContent = "unconnected";
+  btnStop.disabled = true;
+}
+
+function beginNewSession(): { gen: number; signal: AbortSignal } {
+  sessionGeneration += 1;
+  if (activeAbortController) {
+    activeAbortController.abort();
+  }
+  activeAbortController = new AbortController();
+  disconnectActiveClient();
+  return { gen: sessionGeneration, signal: activeAbortController.signal };
+}
+
+function cancelActiveSession(): number {
+  sessionGeneration += 1;
+  if (activeAbortController) {
+    activeAbortController.abort();
+    activeAbortController = null;
+  }
+  disconnectActiveClient();
+  return sessionGeneration;
+}
+
+function trackOperation(task: Promise<void>): void {
+  const prev = activeOperationPromise;
+  activeOperationPromise = prev.then(
+    () => task.catch(() => {}),
+    () => task.catch(() => {}),
+  );
 }
 
 async function refreshCacheStats(): Promise<void> {
@@ -174,6 +302,39 @@ function markChunk(
   if (!cell) return;
   cell.className = `chunk-cell ${state}`;
   cell.textContent = `#${index} ${label}`;
+}
+
+async function inspectVerifiedCachedChunks(
+  m: ArtifactManifestV1,
+  s: ChunkStore,
+  gen?: number,
+): Promise<number[]> {
+  const artId = artifactStorageId(m);
+  const verifiedIndices: number[] = [];
+  for (const desc of m.chunks) {
+    if (gen !== undefined && !isCurrent(gen)) {
+      return [];
+    }
+    const cached = await s.getChunk(artId, desc.index);
+    if (gen !== undefined && !isCurrent(gen)) {
+      return [];
+    }
+    if (!cached) continue;
+    const check = await verifyManifestChunk(m, desc.index, cached);
+    if (gen !== undefined && !isCurrent(gen)) {
+      return [];
+    }
+    if (check.ok) {
+      verifiedIndices.push(desc.index);
+    }
+  }
+  return verifiedIndices;
+}
+
+function formatChunkLabel(source: string): string {
+  if (source === "fallback") return "ok (http)";
+  if (source === "cache") return "ok (cache)";
+  return "ok (p2p)";
 }
 
 function syncWorkerDirectory(profile: DetectedCapabilityProfile): void {
@@ -242,7 +403,6 @@ async function init(): Promise<void> {
 
   store = await createChunkStore({ namespace: storeNamespace });
   storageBackendEl.textContent = store.backend;
-  await refreshCacheStats();
 
   manifest = await buildDeterministicMicroModelManifest();
   manifestEl.textContent = JSON.stringify(
@@ -257,6 +417,21 @@ async function init(): Promise<void> {
     2,
   );
   renderChunkGrid(manifest.chunks.length);
+  await refreshCacheStats();
+
+  const cachedIndices = await inspectVerifiedCachedChunks(manifest, store);
+  for (const idx of cachedIndices) {
+    markChunk(idx, "verified", "ok (cache)");
+  }
+  if (cachedIndices.length === manifest.chunks.length) {
+    assembledBytes = await assembleVerifiedArtifact(manifest, store);
+    btnInfer.disabled = false;
+    fallbackModeEl.textContent = "local-cache";
+    appendLog(
+      `Hydrated ${cachedIndices.length}/${manifest.chunks.length} verified chunks from local ${store.backend} cache (local-cache).`,
+    );
+  }
+
   setStatus("ready");
   appendLog(
     `Initialized with ${store.backend} store, ${runtime.backend} runtime, and ${DEMO_CHUNK_COUNT}x64 KiB manifest.`,
@@ -264,76 +439,149 @@ async function init(): Promise<void> {
 }
 
 btnSeed.addEventListener("click", () => {
-  void (async () => {
+  const task = (async () => {
     if (!store || !manifest) return;
-    btnSeed.disabled = true;
-    btnDownload.disabled = true;
-    btnStartWorker.disabled = true;
+    const trackerErr = validateTrackerUrl(trackerInput.value);
+    if (trackerErr) {
+      setValidationError(trackerErr);
+      appendLog(`Validation error: ${trackerErr}`);
+      return;
+    }
+    const roomErr = validateRoomId(roomInput.value);
+    if (roomErr) {
+      setValidationError(roomErr);
+      appendLog(`Validation error: ${roomErr}`);
+      return;
+    }
+
+    setValidationError("");
+    setRejectionAlert("");
+    const { gen } = beginNewSession();
+    setPrimaryActionsDisabled(true);
+    btnStop.disabled = false;
     setStatus("seeding-init");
 
     const modelBytes = buildDeterministicMicroModelBytes();
     for (let i = 0; i < manifest.chunks.length; i += 1) {
+      if (!isCurrent(gen)) return;
       const slice = sliceMicroModelChunk(modelBytes, i);
       await store.putVerifiedChunk(manifest, i, slice);
+      if (!isCurrent(gen)) return;
       markChunk(i, "seeded", "seeded");
     }
     await refreshCacheStats();
+    if (!isCurrent(gen)) return;
+    assembledBytes = modelBytes;
+    btnInfer.disabled = false;
 
-    client = new WebRtcSwarmClient({
+    const nextClient = new WebRtcSwarmClient({
       trackerUrl: trackerInput.value.trim(),
       roomId: roomInput.value.trim(),
       manifest,
       store,
       roles: ["chunk-seeder"],
-      onPeerConnected: (pid) => appendLog(`WebRTC DataChannel open with ${pid}`),
-      onPeerDisconnected: (pid, reason) =>
-        appendLog(`Peer ${pid} disconnected: ${reason}`),
+      onPeerConnected: (pid) => {
+        if (isCurrent(gen)) {
+          appendLog(`WebRTC DataChannel open with ${pid}`);
+        }
+      },
+      onPeerDisconnected: (pid, reason) => {
+        if (isCurrent(gen)) {
+          appendLog(`Peer ${pid} disconnected: ${reason}`);
+        }
+      },
     });
+    client = nextClient;
 
     if (corruptToggle.checked) {
-      client.setInjectCorruptChunkOnce(0);
+      nextClient.setInjectCorruptChunkOnce(0);
       appendLog("Corrupt-chunk injection armed for chunk #0.");
     }
 
-    const peerId = await client.connect();
-    peerIdEl.textContent = peerId;
-    setStatus("seeding");
-    appendLog(`Seeder ${peerId} announced ${manifest.chunks.length} verified chunks.`);
+    try {
+      const peerId = await nextClient.connect();
+      if (!isCurrent(gen)) {
+        nextClient.close();
+        return;
+      }
+      peerIdEl.textContent = peerId;
+      btnStop.disabled = false;
+      setStatus("seeding");
+      appendLog(`Seeder ${peerId} announced ${manifest.chunks.length} verified chunks.`);
+    } catch (err) {
+      nextClient.close();
+      if (!isCurrent(gen)) return;
+      if (client === nextClient) {
+        client = null;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      setStatus("tracker-error");
+      setRejectionAlert(
+        `Tracker connection failed (${trackerInput.value.trim()}): ${msg}. Edit the Tracker URL and retry.`,
+      );
+      appendLog(`Seeder failed to connect to tracker: ${msg}`);
+      setPrimaryActionsDisabled(false);
+      btnStop.disabled = true;
+    }
   })();
+  trackOperation(task);
 });
 
 btnStartWorker.addEventListener("click", () => {
-  void (async () => {
+  const task = (async () => {
     if (!store || !manifest || !runtime || !visibilityController) return;
-    btnSeed.disabled = true;
-    btnDownload.disabled = true;
-    btnStartWorker.disabled = true;
+    const trackerErr = validateTrackerUrl(trackerInput.value);
+    if (trackerErr) {
+      setValidationError(trackerErr);
+      appendLog(`Validation error: ${trackerErr}`);
+      return;
+    }
+    const roomErr = validateRoomId(roomInput.value);
+    if (roomErr) {
+      setValidationError(roomErr);
+      appendLog(`Validation error: ${roomErr}`);
+      return;
+    }
+
+    setValidationError("");
+    setRejectionAlert("");
+    const { gen } = beginNewSession();
+    setPrimaryActionsDisabled(true);
+    btnStop.disabled = false;
     setStatus("worker-init");
 
     const modelBytes = buildDeterministicMicroModelBytes();
     for (let i = 0; i < manifest.chunks.length; i += 1) {
+      if (!isCurrent(gen)) return;
       const slice = sliceMicroModelChunk(modelBytes, i);
       await store.putVerifiedChunk(manifest, i, slice);
+      if (!isCurrent(gen)) return;
       markChunk(i, "seeded", "seeded");
     }
     await refreshCacheStats();
+    if (!isCurrent(gen)) return;
+    assembledBytes = modelBytes;
+    btnInfer.disabled = false;
 
-    loadedModelHandle = await runtime.loadFromChunkStore(manifest, store);
+    const handle = await runtime.loadFromChunkStore(manifest, store);
+    if (!isCurrent(gen)) return;
+    loadedModelHandle = handle;
     appendLog(
       `Loaded verified model ${loadedModelHandle.modelId} (${loadedModelHandle.modelDigest.slice(0, 12)}) into ${loadedModelHandle.backend}.`,
     );
 
     const profile = visibilityController.getProfile();
-    client = new WebRtcSwarmClient({
+    const nextClient = new WebRtcSwarmClient({
       trackerUrl: trackerInput.value.trim(),
       roomId: roomInput.value.trim(),
       manifest,
       store,
       roles: profile.roles,
       isWorkerActive: () =>
-        visibilityController?.getProfile().activeTabEligible ?? false,
+        isCurrent(gen) &&
+        (visibilityController?.getProfile().activeTabEligible ?? false),
       inferenceHandler: async (req) => {
-        if (!runtime || !loadedModelHandle) {
+        if (!isCurrent(gen) || !runtime || !loadedModelHandle) {
           throw new Error("runtime unavailable");
         }
         if (req.modelId !== loadedModelHandle.modelId) {
@@ -343,9 +591,11 @@ btnStartWorker.addEventListener("click", () => {
           prompt: req.prompt,
           ...(req.maxTokens !== undefined ? { maxTokens: req.maxTokens } : {}),
         });
-        appendLog(
-          `Served Mode A inference ${req.requestId} via ${out.backend} (${out.topConcept}).`,
-        );
+        if (isCurrent(gen)) {
+          appendLog(
+            `Served Mode A inference ${req.requestId} via ${out.backend} (${out.topConcept}).`,
+          );
+        }
         return {
           modelId: out.modelId,
           modelDigest: out.modelDigest,
@@ -355,27 +605,60 @@ btnStartWorker.addEventListener("click", () => {
           elapsedMs: out.elapsedMs,
         };
       },
-      onPeerConnected: (pid) => appendLog(`WebRTC DataChannel open with ${pid}`),
-      onPeerDisconnected: (pid, reason) =>
-        appendLog(`Peer ${pid} disconnected: ${reason}`),
+      onPeerConnected: (pid) => {
+        if (isCurrent(gen)) {
+          appendLog(`WebRTC DataChannel open with ${pid}`);
+        }
+      },
+      onPeerDisconnected: (pid, reason) => {
+        if (isCurrent(gen)) {
+          appendLog(`Peer ${pid} disconnected: ${reason}`);
+        }
+      },
     });
+    client = nextClient;
 
     if (corruptInferToggle.checked) {
-      client.setInjectCorruptInferenceResponseOnce(true);
+      nextClient.setInjectCorruptInferenceResponseOnce(true);
       appendLog("Corrupt remote inference response injection armed.");
     }
 
-    const peerId = await client.connect();
-    peerIdEl.textContent = peerId;
-    workerStarted = true;
-    syncWorkerDirectory(visibilityController.getProfile());
-
-    heartbeatInterval = setInterval(() => {
-      if (visibilityController?.getProfile().activeTabEligible) {
-        client?.sendDirectoryHeartbeat();
+    try {
+      const peerId = await nextClient.connect();
+      if (!isCurrent(gen)) {
+        nextClient.close();
+        return;
       }
-    }, 10_000);
+      peerIdEl.textContent = peerId;
+      workerStarted = true;
+      btnStop.disabled = false;
+      syncWorkerDirectory(visibilityController.getProfile());
+
+      heartbeatInterval = setInterval(() => {
+        if (
+          isCurrent(gen) &&
+          visibilityController?.getProfile().activeTabEligible
+        ) {
+          client?.sendDirectoryHeartbeat();
+        }
+      }, 10_000);
+    } catch (err) {
+      nextClient.close();
+      if (!isCurrent(gen)) return;
+      if (client === nextClient) {
+        client = null;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      setStatus("tracker-error");
+      setRejectionAlert(
+        `Worker failed to connect to tracker (${trackerInput.value.trim()}): ${msg}. Edit the Tracker URL and retry.`,
+      );
+      appendLog(`Worker failed to connect to tracker: ${msg}`);
+      setPrimaryActionsDisabled(false);
+      btnStop.disabled = true;
+    }
   })();
+  trackOperation(task);
 });
 
 btnToggleHidden.addEventListener("click", () => {
@@ -385,46 +668,114 @@ btnToggleHidden.addEventListener("click", () => {
 });
 
 btnQueryDirectory.addEventListener("click", () => {
-  void (async () => {
+  const task = (async () => {
     if (!store || !manifest) return;
-    if (!client) {
-      client = new WebRtcSwarmClient({
+    const trackerErr = validateTrackerUrl(trackerInput.value);
+    if (trackerErr) {
+      setValidationError(trackerErr);
+      appendLog(`Validation error: ${trackerErr}`);
+      return;
+    }
+    const roomErr = validateRoomId(roomInput.value);
+    if (roomErr) {
+      setValidationError(roomErr);
+      appendLog(`Validation error: ${roomErr}`);
+      return;
+    }
+    setValidationError("");
+    setRejectionAlert("");
+
+    let gen = sessionGeneration;
+    let activeClient = client;
+    let createdNew = false;
+
+    if (!activeClient) {
+      const started = beginNewSession();
+      gen = started.gen;
+      createdNew = true;
+      const nextClient = new WebRtcSwarmClient({
         trackerUrl: trackerInput.value.trim(),
         roomId: roomInput.value.trim(),
         manifest,
         store,
         roles: ["client-only"],
-        onPeerConnected: (pid) => appendLog(`WebRTC DataChannel open with ${pid}`),
-        onPeerDisconnected: (pid, reason) =>
-          appendLog(`Peer ${pid} disconnected: ${reason}`),
+        onPeerConnected: (pid) => {
+          if (isCurrent(gen)) {
+            appendLog(`WebRTC DataChannel open with ${pid}`);
+          }
+        },
+        onPeerDisconnected: (pid, reason) => {
+          if (isCurrent(gen)) {
+            appendLog(`Peer ${pid} disconnected: ${reason}`);
+          }
+        },
       });
-      const peerId = await client.connect();
-      peerIdEl.textContent = peerId;
-      appendLog(`Client-only peer ${peerId} connected for Mode A directory query.`);
+      client = nextClient;
+      activeClient = nextClient;
+      btnStop.disabled = false;
     }
 
-    discoveredEntries = await client.queryDirectory({ mode: "mode-a" });
-    directoryEl.textContent = JSON.stringify(discoveredEntries, null, 2);
-    btnRemoteInfer.disabled = false;
-    appendLog(
-      `Mode A directory query returned ${discoveredEntries.length} active worker entry(ies).`,
-    );
+    try {
+      if (createdNew) {
+        const peerId = await activeClient.connect();
+        if (!isCurrent(gen)) {
+          activeClient.close();
+          return;
+        }
+        peerIdEl.textContent = peerId;
+        appendLog(`Client-only peer ${peerId} connected for Mode A directory query.`);
+      }
+
+      const entries = await activeClient.queryDirectory({ mode: "mode-a" });
+      if (!isCurrent(gen)) return;
+      discoveredEntries = entries;
+      directoryEl.textContent = JSON.stringify(discoveredEntries, null, 2);
+      btnRemoteInfer.disabled = false;
+      appendLog(
+        `Mode A directory query returned ${discoveredEntries.length} active worker entry(ies).`,
+      );
+    } catch (err) {
+      if (createdNew) {
+        activeClient.close();
+        if (client === activeClient) {
+          client = null;
+        }
+      }
+      if (!isCurrent(gen)) return;
+      if (createdNew) {
+        btnStop.disabled = true;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      setRejectionAlert(`Directory query failed: ${msg}`);
+      appendLog(`Directory query failed: ${msg}`);
+    }
   })();
+  trackOperation(task);
 });
 
 btnRemoteInfer.addEventListener("click", () => {
-  void (async () => {
-    if (!client || !manifest) return;
-    rejectionAlertEl.textContent = "";
+  const task = (async () => {
+    const activeClient = client;
+    if (!activeClient || !manifest) return;
+    const promptErr = validatePrompt(promptInput.value);
+    if (promptErr) {
+      setValidationError(promptErr);
+      appendLog(`Validation error: ${promptErr}`);
+      return;
+    }
+    const gen = sessionGeneration;
+    setValidationError("");
+    setRejectionAlert("");
     setStatus("remote-inferring");
 
     const preferredPeerId = discoveredEntries[0]?.peerId;
     if (preferredPeerId) {
-      await client.waitForPeers(1, 5_000);
+      await activeClient.waitForPeers(1, 5_000);
+      if (!isCurrent(gen)) return;
     }
 
     try {
-      const result = await client.requestRemoteInference({
+      const result = await activeClient.requestRemoteInference({
         ...(preferredPeerId ? { peerId: preferredPeerId } : {}),
         modelId: manifest.modelId,
         prompt: promptInput.value,
@@ -439,6 +790,7 @@ btnRemoteInfer.addEventListener("click", () => {
           };
         },
       });
+      if (!isCurrent(gen)) return;
 
       if (result.mode === "remote-worker") {
         remoteInferenceOutputEl.textContent = `[mode-a-remote] verified=${result.verifiedIntegrity} worker=${result.workerPeerId} backend=${result.backend} output=${result.outputText}`;
@@ -454,118 +806,311 @@ btnRemoteInfer.addEventListener("click", () => {
         );
       }
     } catch (err) {
+      if (!isCurrent(gen)) return;
       const msg = err instanceof Error ? err.message : String(err);
-      rejectionAlertEl.textContent = `REJECTED remote inference: ${msg}`;
+      setRejectionAlert(`REJECTED remote inference: ${msg}`);
       remoteInferenceOutputEl.textContent = `[remote-rejected] ${msg}`;
       setStatus("remote-rejected");
       appendLog(`Remote inference rejected fail-closed: ${msg}`);
     }
   })();
+  trackOperation(task);
 });
 
 btnDownload.addEventListener("click", () => {
-  void (async () => {
+  const task = (async () => {
     if (!store || !manifest) return;
-    btnSeed.disabled = true;
-    btnDownload.disabled = true;
-    btnStartWorker.disabled = true;
-    rejectionAlertEl.textContent = "";
-    setStatus("connecting");
+    const trackerErr = validateTrackerUrl(trackerInput.value);
+    if (trackerErr) {
+      setValidationError(trackerErr);
+      appendLog(`Validation error: ${trackerErr}`);
+      return;
+    }
+    const roomErr = validateRoomId(roomInput.value);
+    if (roomErr) {
+      setValidationError(roomErr);
+      appendLog(`Validation error: ${roomErr}`);
+      return;
+    }
 
-    client = new WebRtcSwarmClient({
+    setValidationError("");
+    setRejectionAlert("");
+    const { gen, signal } = beginNewSession();
+    setPrimaryActionsDisabled(true);
+    btnStop.disabled = false;
+
+    // Check local OPFS/IDB cache FIRST before waiting for remote WebRTC peers (BSA-003)
+    const cachedIndices = await inspectVerifiedCachedChunks(manifest, store, gen);
+    if (!isCurrent(gen)) return;
+    if (cachedIndices.length === manifest.chunks.length) {
+      for (const idx of cachedIndices) {
+        markChunk(idx, "verified", "ok (cache)");
+      }
+      fallbackModeEl.textContent = "local-cache";
+      const bytes = await assembleVerifiedArtifact(manifest, store);
+      if (!isCurrent(gen)) return;
+      assembledBytes = bytes;
+      await refreshCacheStats();
+      if (!isCurrent(gen)) return;
+      setStatus("verified");
+      btnInfer.disabled = false;
+      btnStop.disabled = true;
+      setPrimaryActionsDisabled(false);
+      appendLog(
+        `Verified ${manifest.chunks.length}/${manifest.chunks.length} chunks directly from local ${store.backend} cache (local-cache, 0 peers needed).`,
+      );
+      if (promptInput.value.trim()) {
+        const out = await runLocalMicroInference(assembledBytes, promptInput.value);
+        if (!isCurrent(gen)) return;
+        inferenceOutputEl.textContent = out.summary;
+      }
+      return;
+    }
+
+    setStatus("connecting");
+    const useFallback = fallbackToggle.checked;
+    const fallbackFetchChunk = useFallback
+      ? async (chunkIndex: number): Promise<Uint8Array> => {
+          if (signal.aborted || !isCurrent(gen)) {
+            throw new Error("download aborted");
+          }
+          const resp = await fetch(
+            `${defaultFallbackBase}/chunks/${chunkIndex}`,
+            { signal },
+          );
+          if (!resp.ok) {
+            throw new Error(`fallback HTTP ${resp.status} for chunk ${chunkIndex}`);
+          }
+          const buf = await resp.arrayBuffer();
+          if (signal.aborted || !isCurrent(gen)) {
+            throw new Error("download aborted");
+          }
+          return new Uint8Array(buf);
+        }
+      : undefined;
+
+    const nextClient = new WebRtcSwarmClient({
       trackerUrl: trackerInput.value.trim(),
       roomId: roomInput.value.trim(),
       manifest,
       store,
       roles: ["client-only"],
-      onPeerConnected: (pid) => appendLog(`WebRTC DataChannel open with ${pid}`),
-      onPeerDisconnected: (pid, reason) =>
-        appendLog(`Peer ${pid} disconnected: ${reason}`),
+      onPeerConnected: (pid) => {
+        if (isCurrent(gen)) {
+          appendLog(`WebRTC DataChannel open with ${pid}`);
+        }
+      },
+      onPeerDisconnected: (pid, reason) => {
+        if (isCurrent(gen)) {
+          appendLog(`Peer ${pid} disconnected: ${reason}`);
+        }
+      },
     });
+    client = nextClient;
 
-    const peerId = await client.connect();
-    peerIdEl.textContent = peerId;
-    appendLog(`Leecher ${peerId} joined room ${roomInput.value.trim()}.`);
+    let trackerConnected = false;
+    try {
+      const peerId = await nextClient.connect();
+      if (!isCurrent(gen)) {
+        nextClient.close();
+        return;
+      }
+      trackerConnected = true;
+      peerIdEl.textContent = peerId;
+      btnStop.disabled = false;
+      appendLog(`Leecher ${peerId} joined room ${roomInput.value.trim()}.`);
+    } catch (err) {
+      nextClient.close();
+      if (client === nextClient) {
+        client = null;
+      }
+      if (!isCurrent(gen)) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      appendLog(`Tracker connection failed (${trackerInput.value.trim()}): ${msg}`);
+      if (!useFallback) {
+        setStatus("tracker-error");
+        setRejectionAlert(
+          `Tracker connection failed (${trackerInput.value.trim()}): ${msg}. Check the Tracker URL or enable Degraded HTTP Fallback and retry.`,
+        );
+        setPrimaryActionsDisabled(false);
+        btnStop.disabled = true;
+        return;
+      }
+      appendLog(
+        `Tracker unreachable; falling back cleanly to verified HTTP download (${defaultFallbackBase}/chunks/*).`,
+      );
+    }
 
-    const waitMs = fallbackToggle.checked ? 500 : 8_000;
-    const connectedPeers = await client.waitForPeers(1, waitMs);
-    appendLog(`Discovered ${connectedPeers.length} connected WebRTC peer(s).`);
+    let hadCorruptRejection = false;
+    let corruptChunkIndex: number | null = null;
+    let corruptPeerId: string | null = null;
+
+    if (trackerConnected && client === nextClient) {
+      const waitMs = useFallback ? 500 : 8_000;
+      const connectedPeers = await nextClient.waitForPeers(1, waitMs);
+      if (!isCurrent(gen)) return;
+      appendLog(`Discovered ${connectedPeers.length} connected WebRTC peer(s).`);
+    }
+
+    if (!isCurrent(gen)) return;
     setStatus("downloading");
 
-    const useFallback = fallbackToggle.checked;
-    const fallbackFetchChunk = useFallback
-      ? async (chunkIndex: number): Promise<Uint8Array> => {
-          const resp = await fetch(`${defaultFallbackBase}/chunks/${chunkIndex}`);
-          if (!resp.ok) {
-            throw new Error(`fallback HTTP ${resp.status} for chunk ${chunkIndex}`);
-          }
-          return new Uint8Array(await resp.arrayBuffer());
-        }
-      : undefined;
-
     try {
-      const result = await client.downloadArtifact({
-        ...(fallbackFetchChunk ? { fallbackFetchChunk } : {}),
-        onChunkVerified: (evt) => {
-          markChunk(
-            evt.chunkIndex,
-            "verified",
-            `ok (${evt.source === "fallback" ? "http" : "p2p"})`,
-          );
-          appendLog(`Chunk #${evt.chunkIndex} SHA-256 verified from ${evt.source}`);
-        },
-        onCorruptChunkRejected: (evt) => {
-          markChunk(evt.chunkIndex, "rejected", "corrupt-rejected");
-          rejectionAlertEl.textContent = `REJECTED corrupt chunk #${evt.chunkIndex} from ${evt.peerId}: ${evt.reason}`;
-          appendLog(
-            `REJECTED corrupt chunk #${evt.chunkIndex} from ${evt.peerId} (peer banned)`,
-          );
-        },
-        onFallbackModeChange: (mode) => {
-          fallbackModeEl.textContent = mode;
-        },
-      });
+      const onChunkVerified = (evt: { chunkIndex: number; source: string }) => {
+        if (!isCurrent(gen)) return;
+        markChunk(evt.chunkIndex, "verified", formatChunkLabel(evt.source));
+        appendLog(`Chunk #${evt.chunkIndex} SHA-256 verified from ${evt.source}`);
+      };
+      const onCorruptChunkRejected = (evt: {
+        peerId: string;
+        chunkIndex: number;
+        reason: string;
+      }) => {
+        if (!isCurrent(gen)) return;
+        hadCorruptRejection = true;
+        corruptChunkIndex = evt.chunkIndex;
+        corruptPeerId = evt.peerId;
+        markChunk(evt.chunkIndex, "rejected", "corrupt-rejected");
+        setRejectionAlert(
+          `REJECTED corrupt chunk #${evt.chunkIndex} from ${evt.peerId}: ${evt.reason}`,
+          "error",
+        );
+        appendLog(
+          `REJECTED corrupt chunk #${evt.chunkIndex} from ${evt.peerId} (peer banned)`,
+        );
+      };
+      const onFallbackModeChange = (mode: string) => {
+        if (!isCurrent(gen)) return;
+        fallbackModeEl.textContent =
+          mode === "local-only" && useFallback ? "http-fallback" : mode;
+      };
 
-      fallbackModeEl.textContent = result.fallbackMode;
-      assembledBytes = await assembleVerifiedArtifact(manifest, store);
+      const result =
+        trackerConnected && client === nextClient
+          ? await nextClient.downloadArtifact({
+              ...(fallbackFetchChunk ? { fallbackFetchChunk } : {}),
+              signal,
+              onChunkVerified,
+              onCorruptChunkRejected,
+              onFallbackModeChange,
+            })
+          : await downloadVerifiedArtifact({
+              manifest,
+              store,
+              peers: new Map(),
+              ...(fallbackFetchChunk ? { fallbackFetchChunk } : {}),
+              signal,
+              onChunkVerified,
+              onCorruptChunkRejected,
+              onFallbackModeChange,
+            });
+
+      if (!isCurrent(gen)) return;
+
+      if (result.fallbackChunksUsed > 0) {
+        fallbackModeEl.textContent = "http-fallback";
+      } else if (result.bytesDownloaded === 0) {
+        fallbackModeEl.textContent = "local-cache";
+      } else {
+        fallbackModeEl.textContent = result.fallbackMode;
+      }
+
+      const bytes = await assembleVerifiedArtifact(manifest, store);
+      if (!isCurrent(gen)) return;
+      assembledBytes = bytes;
       const cachedCheck = await store.hasChunk(artifactStorageId(manifest), 0);
       await refreshCacheStats();
+      if (!isCurrent(gen)) return;
       appendLog(
         `Verified ${result.verifiedChunks}/${result.totalChunks} chunks (fallback=${result.fallbackChunksUsed}, cached=${cachedCheck}).`,
       );
+      if (hadCorruptRejection) {
+        setRejectionAlert(
+          `Recovered chunk #${corruptChunkIndex ?? 0} cleanly after banning corrupt peer ${corruptPeerId ?? "unknown"}; all ${result.verifiedChunks}/${result.totalChunks} chunks verified.`,
+          "info",
+        );
+      }
       setStatus("verified");
       btnInfer.disabled = false;
+      setPrimaryActionsDisabled(false);
 
-      const out = await runLocalMicroInference(assembledBytes, promptInput.value);
-      inferenceOutputEl.textContent = out.summary;
+      if (promptInput.value.trim()) {
+        const out = await runLocalMicroInference(assembledBytes, promptInput.value);
+        if (!isCurrent(gen)) return;
+        inferenceOutputEl.textContent = out.summary;
+      }
     } catch (err) {
+      if (!isCurrent(gen)) return;
       await refreshCacheStats();
+      if (!isCurrent(gen)) return;
+      disconnectActiveClient();
       const message = err instanceof Error ? err.message : String(err);
       setStatus("failed-closed");
       if (!rejectionAlertEl.textContent) {
-        rejectionAlertEl.textContent = message;
+        setRejectionAlert(message, "error");
       }
       appendLog(`Download halted fail-closed: ${message}`);
+      setPrimaryActionsDisabled(false);
     }
   })();
+  trackOperation(task);
 });
 
 btnInfer.addEventListener("click", () => {
   void (async () => {
     if (!assembledBytes) return;
+    const promptErr = validatePrompt(promptInput.value);
+    if (promptErr) {
+      setValidationError(promptErr);
+      appendLog(`Validation error: ${promptErr}`);
+      return;
+    }
+    setValidationError("");
     const out = await runLocalMicroInference(assembledBytes, promptInput.value);
     inferenceOutputEl.textContent = out.summary;
     appendLog(`Local inference complete: ${out.topConcept}`);
   })();
 });
 
+btnStop.addEventListener("click", () => {
+  cancelActiveSession();
+  btnRemoteInfer.disabled = true;
+  fallbackModeEl.textContent = assembledBytes ? "local-cache" : "idle";
+  setPrimaryActionsDisabled(false);
+  setStatus("ready");
+  appendLog("Stopped active swarm session and disconnected from tracker.");
+});
+
+btnClearCache.addEventListener("click", () => {
+  const gen = cancelActiveSession();
+  const clearTask = (async () => {
+    if (!store || !manifest) return;
+    // Wait for any cancelled in-flight operation to settle before deleting OPFS/IDB entries
+    await activeOperationPromise.catch(() => {});
+    if (!isCurrent(gen)) return;
+    await store.deleteArtifact(artifactStorageId(manifest));
+    if (!isCurrent(gen)) return;
+    assembledBytes = null;
+    loadedModelHandle = null;
+    btnInfer.disabled = true;
+    btnRemoteInfer.disabled = true;
+    fallbackModeEl.textContent = "idle";
+    renderChunkGrid(manifest.chunks.length);
+    await refreshCacheStats();
+    if (!isCurrent(gen)) return;
+    setValidationError("");
+    setRejectionAlert("");
+    inferenceOutputEl.textContent = "waiting for verified artifact...";
+    setPrimaryActionsDisabled(false);
+    setStatus("ready");
+    appendLog(`Cleared local ${store.backend} chunk cache.`);
+  })();
+  void clearTask;
+});
+
 window.addEventListener("beforeunload", () => {
-  if (heartbeatInterval !== null) {
-    clearInterval(heartbeatInterval);
-    heartbeatInterval = null;
-  }
+  cancelActiveSession();
   visibilityController?.dispose();
-  client?.close();
   runtime?.dispose();
 });
 
