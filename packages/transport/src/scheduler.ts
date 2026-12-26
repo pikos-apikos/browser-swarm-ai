@@ -47,6 +47,7 @@ export interface SwarmDownloadOptions {
   readonly peers: ReadonlyMap<string, PeerChunkSource>;
   readonly fallbackFetchChunk?: (chunkIndex: number) => Promise<Uint8Array>;
   readonly concurrency?: number;
+  readonly signal?: AbortSignal;
   readonly onChunkVerified?: (event: ChunkVerifiedEvent) => void;
   readonly onCorruptChunkRejected?: (event: CorruptChunkEvent) => void;
   readonly onFallbackModeChange?: (mode: FallbackMode) => void;
@@ -75,16 +76,25 @@ export interface SwarmDownloadResult {
 export async function downloadVerifiedArtifact(
   options: SwarmDownloadOptions,
 ): Promise<SwarmDownloadResult> {
-  const { manifest, store, peers, fallbackFetchChunk } = options;
+  const { manifest, store, peers, fallbackFetchChunk, signal } = options;
   const artId = artifactStorageId(manifest);
   const bannedPeers = new Set<string>();
   const pending = new Set<number>();
 
+  const assertNotAborted = () => {
+    if (signal?.aborted) {
+      throw new Error("download aborted");
+    }
+  };
+
   // Zero-trust cache revalidation: only skip a cached chunk if its SHA-256 still matches
   for (const chunk of manifest.chunks) {
+    assertNotAborted();
     const cached = await store.getChunk(artId, chunk.index);
+    assertNotAborted();
     if (cached) {
       const check = await verifyManifestChunk(manifest, chunk.index, cached);
+      assertNotAborted();
       if (check.ok) {
         options.onChunkVerified?.({
           chunkIndex: chunk.index,
@@ -158,6 +168,7 @@ export async function downloadVerifiedArtifact(
   const inFlight = new Set<number>();
 
   while (pending.size > 0) {
+    assertNotAborted();
     const activePeers = getActivePeers();
     if (activePeers.length > 1) {
       updateFallbackMode("swarm-multi-peer");
@@ -181,11 +192,13 @@ export async function downloadVerifiedArtifact(
         (async () => {
           try {
             const rawBytes = await peer.requestChunk(chunkIndex);
+            assertNotAborted();
             const verified = await store.putVerifiedChunk(
               manifest,
               chunkIndex,
               rawBytes,
             );
+            assertNotAborted();
             pending.delete(chunkIndex);
             bytesDownloaded += verified.size;
             options.onChunkVerified?.({
@@ -195,6 +208,9 @@ export async function downloadVerifiedArtifact(
               size: verified.size,
             });
           } catch (err) {
+            if (signal?.aborted) {
+              return;
+            }
             if (
               err instanceof ChunkStorageError &&
               err.code === "VERIFICATION_FAILED"
@@ -224,9 +240,11 @@ export async function downloadVerifiedArtifact(
 
     if (batch.length > 0) {
       await Promise.all(batch);
+      assertNotAborted();
       continue;
     }
 
+    assertNotAborted();
     if (!fallbackFetchChunk) {
       throw new Error(
         `unable to fetch ${pending.size} remaining chunk(s): no healthy peers and no fallback configured`,
@@ -236,7 +254,9 @@ export async function downloadVerifiedArtifact(
     updateFallbackMode("local-only");
     const nextChunk = pending.values().next().value as number;
     const rawBytes = await fallbackFetchChunk(nextChunk);
+    assertNotAborted();
     const verified = await store.putVerifiedChunk(manifest, nextChunk, rawBytes);
+    assertNotAborted();
     pending.delete(nextChunk);
     bytesDownloaded += verified.size;
     fallbackChunksUsed += 1;

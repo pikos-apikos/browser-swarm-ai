@@ -27,6 +27,15 @@ interface IterableDirectoryHandle extends FileSystemDirectoryHandle {
 }
 
 const CHUNK_FILE_RE = /^chunk-(\d+)\.bin$/;
+const MAX_SCANNED_OPFS_ENTRIES = 10_000;
+
+function isNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return false;
+  }
+  const name = (err as { readonly name?: unknown }).name;
+  return name === "NotFoundError";
+}
 
 function isValidChunkIndex(chunkIndex: number): boolean {
   return Number.isSafeInteger(chunkIndex) && chunkIndex >= 0;
@@ -119,25 +128,54 @@ export class OpfsChunkStore implements ChunkStore {
 
     const nextSizes = new Map<string, number>();
     let nextTotalBytes = 0;
-    for await (const entry of root.values()) {
-      if (entry.kind !== "directory") {
-        continue;
-      }
-      const artifactDir = entry as IterableDirectoryHandle;
-      if (typeof artifactDir.values !== "function") {
-        continue;
-      }
-      for await (const child of artifactDir.values()) {
-        if (child.kind !== "file") {
+    let scannedEntries = 0;
+    try {
+      for await (const entry of root.values()) {
+        if (scannedEntries >= MAX_SCANNED_OPFS_ENTRIES) {
+          break;
+        }
+        scannedEntries += 1;
+        if (entry.kind !== "directory") {
           continue;
         }
-        const match = CHUNK_FILE_RE.exec(child.name);
-        if (!match) {
+        const artifactDir = entry as IterableDirectoryHandle;
+        if (typeof artifactDir.values !== "function") {
           continue;
         }
-        const file = await (child as FileSystemFileHandle).getFile();
-        nextSizes.set(`${entry.name}::${match[1]}`, file.size);
-        nextTotalBytes += file.size;
+        try {
+          for await (const child of artifactDir.values()) {
+            if (scannedEntries >= MAX_SCANNED_OPFS_ENTRIES) {
+              break;
+            }
+            scannedEntries += 1;
+            if (child.kind !== "file") {
+              continue;
+            }
+            const match = CHUNK_FILE_RE.exec(child.name);
+            if (!match) {
+              continue;
+            }
+            try {
+              const file = await (child as FileSystemFileHandle).getFile();
+              nextSizes.set(`${entry.name}::${match[1]}`, file.size);
+              nextTotalBytes += file.size;
+            } catch (err) {
+              if (isNotFoundError(err)) {
+                continue;
+              }
+              throw err;
+            }
+          }
+        } catch (err) {
+          if (isNotFoundError(err)) {
+            continue;
+          }
+          throw err;
+        }
+      }
+    } catch (err) {
+      if (!isNotFoundError(err)) {
+        throw err;
       }
     }
 
@@ -154,7 +192,9 @@ export class OpfsChunkStore implements ChunkStore {
     };
   }
 
-  public async checkQuota(requestedBytes: number): Promise<QuotaCheckResult> {
+  private async checkQuotaUnlocked(
+    requestedBytes: number,
+  ): Promise<QuotaCheckResult> {
     if (!this.hydrated) {
       await this.scanPersistedEntries();
     }
@@ -167,6 +207,10 @@ export class OpfsChunkStore implements ChunkStore {
       requestedBytes > 0 &&
       usedBytes + requestedBytes <= quotaBytes;
     return { admitted, quotaBytes, usedBytes, requestedBytes };
+  }
+
+  public async checkQuota(requestedBytes: number): Promise<QuotaCheckResult> {
+    return this.enqueueWrite(() => this.checkQuotaUnlocked(requestedBytes));
   }
 
   public async putVerifiedChunk(
@@ -191,7 +235,7 @@ export class OpfsChunkStore implements ChunkStore {
       const deltaBytes = bytes.byteLength - prevSize;
 
       if (deltaBytes > 0) {
-        const quota = await this.checkQuota(deltaBytes);
+        const quota = await this.checkQuotaUnlocked(deltaBytes);
         if (!quota.admitted) {
           throw new ChunkStorageError(
             "QUOTA_EXCEEDED",
@@ -290,7 +334,6 @@ export class OpfsChunkStore implements ChunkStore {
   }
 
   public async getStats(): Promise<ChunkStoreStats> {
-    await this.writeQueue;
-    return this.scanPersistedEntries();
+    return this.enqueueWrite(() => this.scanPersistedEntries());
   }
 }

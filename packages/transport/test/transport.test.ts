@@ -11,6 +11,7 @@ import {
   FrameType,
   MultiChannelPacer,
   SctpChannelPacer,
+  WebRtcSwarmClient,
   assembleVerifiedArtifact,
   decodeFrame,
   downloadVerifiedArtifact,
@@ -400,5 +401,28 @@ describe("Swarm downloader: bad-peer rejection and degraded fallback", () => {
     expect(result.fallbackChunksUsed).toBe(0);
     expect(result.fallbackMode).toBe("local-only");
     expect(sources).toEqual(["cache", "cache", "cache"]);
+  });
+
+  it("WebRtcSwarmClient.close() immediately unblocks waitForPeers()", async () => {
+    const { manifest } = await makeMultiChunkArtifact(2, 1024);
+    const store = new MemoryChunkStore();
+    const client = new WebRtcSwarmClient({
+      trackerUrl: "ws://127.0.0.1:1",
+      roomId: "model:close-unblock",
+      manifest,
+      store,
+      roles: ["client-only"],
+    });
+
+    const startedAt = Date.now();
+    const waitPromise = client.waitForPeers(1, 8_000);
+    setTimeout(() => {
+      client.close();
+    }, 25);
+
+    const peers = await waitPromise;
+    const elapsedMs = Date.now() - startedAt;
+    expect(peers).toEqual([]);
+    expect(elapsedMs).toBeLessThan(1_000);
   });
 });

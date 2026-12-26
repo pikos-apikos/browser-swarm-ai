@@ -412,11 +412,23 @@ test.describe("Real 2-Tab Browser WebRTC P2P Swarm Demo", () => {
     });
     await expect(page.locator("#inference-output")).toContainText("[local-q8] concept=");
 
-    const afterMetrics = await page.evaluate(() => ({
-      docScrollWidth: document.documentElement.scrollWidth,
-      innerWidth: window.innerWidth,
-    }));
+    const afterMetrics = await page.evaluate(() => {
+      const innerWidth = window.innerWidth;
+      const overflowing: string[] = [];
+      for (const el of Array.from(document.querySelectorAll(".panel, pre"))) {
+        const rect = el.getBoundingClientRect();
+        if (rect.right > innerWidth + 1) {
+          overflowing.push(`${el.tagName}#${el.id || el.className}:${rect.right}`);
+        }
+      }
+      return {
+        docScrollWidth: document.documentElement.scrollWidth,
+        innerWidth,
+        overflowing,
+      };
+    });
     expect(afterMetrics.docScrollWidth).toBeLessThanOrEqual(afterMetrics.innerWidth);
+    expect(afterMetrics.overflowing).toEqual([]);
     expect(errs.pageErrors).toEqual([]);
 
     await context.close();
@@ -598,7 +610,7 @@ test.describe("Real 2-Tab Browser WebRTC P2P Swarm Demo", () => {
       "Inference prompt cannot be empty",
     );
 
-    // BSA-007: Event log auto-scrolls to newest entries
+    // BSA-007: Event log unconditionally overflows and auto-scrolls to newest entries
     const scrollState = await page.evaluate(() => {
       const log = document.getElementById("event-log")!;
       return {
@@ -607,11 +619,10 @@ test.describe("Real 2-Tab Browser WebRTC P2P Swarm Demo", () => {
         clientHeight: log.clientHeight,
       };
     });
-    if (scrollState.scrollHeight > scrollState.clientHeight) {
-      expect(scrollState.scrollTop + scrollState.clientHeight).toBeGreaterThanOrEqual(
-        scrollState.scrollHeight - 4,
-      );
-    }
+    expect(scrollState.scrollHeight).toBeGreaterThan(scrollState.clientHeight);
+    expect(scrollState.scrollTop + scrollState.clientHeight).toBeGreaterThanOrEqual(
+      scrollState.scrollHeight - 4,
+    );
 
     expect(errs.consoleErrors).toEqual([]);
     expect(errs.pageErrors).toEqual([]);
@@ -691,5 +702,104 @@ test.describe("Real 2-Tab Browser WebRTC P2P Swarm Demo", () => {
 
     await badSeederCtx.close();
     await leecherCtx.close();
+  });
+
+  test("BSA-003 (default / URL): OPFS reload hydrates cache stats without ?ns= via sessionStorage", async ({
+    browser,
+  }) => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const errs = attachErrorCollectors(page);
+
+    // Load default "/" WITHOUT ?ns=
+    await page.goto(`${demoUrl}/`);
+    await expect(page.locator("#status-badge")).toHaveText("ready");
+
+    await page.locator("#tracker-url").fill(trackerUrl);
+    await page.locator("#fallback-toggle").check();
+    await page.locator("#btn-download").click();
+    await expect(page.locator("#status-badge")).toHaveText("verified", {
+      timeout: 15_000,
+    });
+    await expect(page.locator("#cache-stats")).toHaveText("chunks=8 bytes=524288");
+
+    // Reload default "/" -> sessionStorage namespace preserves OPFS hydration
+    await page.reload();
+    await expect(page.locator("#status-badge")).toHaveText("ready");
+    await expect(page.locator("#cache-stats")).toHaveText("chunks=8 bytes=524288");
+    await expect(page.locator("#fallback-mode")).toHaveText("local-cache");
+    await expect(page.locator("#btn-infer")).toBeEnabled();
+    for (let i = 0; i < 8; i += 1) {
+      await expect(page.locator(`.chunk-cell[data-chunk-index="${i}"]`)).toContainText(
+        "ok (cache)",
+      );
+    }
+
+    expect(errs.consoleErrors).toEqual([]);
+    expect(errs.pageErrors).toEqual([]);
+    await context.close();
+  });
+
+  test("BSA-004 (cancellation): Stop/Disconnect mid-waitForPeers and mid-HTTP download, and Clear Local Cache mid-download never repopulate", async ({
+    browser,
+  }) => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const errs = attachErrorCollectors(page);
+
+    const url = `${demoUrl}/?tracker=${encodeURIComponent(trackerUrl)}&room=model:e2e-cancel-room&ns=e2e-cancel-1`;
+    await page.goto(url);
+    await expect(page.locator("#status-badge")).toHaveText("ready");
+
+    // 1. Stop / Disconnect mid-waitForPeers (0 peers, fallback off) -> stays ready, no delayed failed-closed
+    await page.locator("#btn-download").click();
+    await expect(page.locator("#event-log")).toContainText("joined room", {
+      timeout: 5_000,
+    });
+    await page.locator("#btn-stop").click();
+    await expect(page.locator("#status-badge")).toHaveText("ready");
+    await expect(page.locator("#btn-download")).toBeEnabled();
+    await page.waitForTimeout(1_000);
+    await expect(page.locator("#status-badge")).toHaveText("ready");
+
+    // 2. Stop / Disconnect mid-active HTTP fallback download (delayed route) -> aborts cleanly
+    await page.route("**/fallback/chunks/*", async (route) => {
+      await new Promise((r) => setTimeout(r, 250));
+      await route.continue();
+    });
+
+    await page.locator("#fallback-toggle").check();
+    await page.locator("#btn-download").click();
+    await expect(page.locator('.chunk-cell[data-chunk-index="0"]')).toContainText(
+      "ok (http)",
+      { timeout: 10_000 },
+    );
+    await page.locator("#btn-stop").click();
+    await expect(page.locator("#status-badge")).toHaveText("ready");
+    const statsAfterStop = await page.locator("#cache-stats").textContent();
+    await page.waitForTimeout(800);
+    await expect(page.locator("#status-badge")).toHaveText("ready");
+    await expect(page.locator("#cache-stats")).toHaveText(statsAfterStop ?? "");
+
+    // 3. Clear Local Cache mid-active HTTP fallback download -> stays chunks=0 bytes=0 and never repopulates
+    await page.locator("#btn-clear-cache").click();
+    await expect(page.locator("#cache-stats")).toHaveText("chunks=0 bytes=0");
+
+    await page.locator("#btn-download").click();
+    await expect(page.locator('.chunk-cell[data-chunk-index="0"]')).toContainText(
+      "ok (http)",
+      { timeout: 10_000 },
+    );
+    await page.locator("#btn-clear-cache").click();
+    await expect(page.locator("#cache-stats")).toHaveText("chunks=0 bytes=0", {
+      timeout: 5_000,
+    });
+    await expect(page.locator("#status-badge")).toHaveText("ready");
+    await page.waitForTimeout(800);
+    await expect(page.locator("#cache-stats")).toHaveText("chunks=0 bytes=0");
+    await expect(page.locator(".chunk-cell.pending")).toHaveCount(8);
+
+    expect(errs.pageErrors).toEqual([]);
+    await context.close();
   });
 });

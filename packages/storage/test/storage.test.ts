@@ -222,6 +222,40 @@ describe("Quota-checked verified ChunkStore", () => {
         chunkCount: 0,
         totalBytes: 0,
       });
+
+      // Concurrent getStats() + putVerifiedChunk() + deleteArtifact() stay serialized and accurate
+      const [put0, statsMid, put1, statsConcurrent] = await Promise.all([
+        store2.putVerifiedChunk(manifest, 0, c0),
+        store2.getStats(),
+        store2.putVerifiedChunk(manifest, 1, c1),
+        store2.getStats(),
+      ]);
+      expect(put0.ok).toBe(true);
+      expect(put1.ok).toBe(true);
+      expect([0, 1, 2]).toContain(statsMid.chunkCount);
+      expect([0, 1, 2]).toContain(statsConcurrent.chunkCount);
+      const statsEnd = await store2.getStats();
+      expect(statsEnd).toEqual({
+        backend: "opfs",
+        chunkCount: 2,
+        totalBytes: c0.byteLength + c1.byteLength,
+      });
+
+      // NotFoundError during getFile() inside scanPersistedEntries() is tolerated cleanly
+      const storeDir = await mockRoot.getDirectoryHandle("opfs-reload-test");
+      const firstSubdir = (await storeDir.values().next()).value as MockDirHandle;
+      const vanishedFile = await firstSubdir.getFileHandle("chunk-1.bin");
+      vanishedFile.getFile = async () => {
+        const err = new Error("entry vanished");
+        err.name = "NotFoundError";
+        throw err;
+      };
+      const statsAfterVanish = await store2.getStats();
+      expect(statsAfterVanish).toEqual({
+        backend: "opfs",
+        chunkCount: 1,
+        totalBytes: c0.byteLength,
+      });
     } finally {
       if (origNavigator) {
         Object.defineProperty(globalThis, "navigator", origNavigator);
