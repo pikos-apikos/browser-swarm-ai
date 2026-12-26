@@ -7,6 +7,7 @@ import {
 import {
   ChunkStorageError,
   MemoryChunkStore,
+  OpfsChunkStore,
   artifactStorageId,
   createChunkStore,
 } from "../src/index.js";
@@ -111,5 +112,122 @@ describe("Quota-checked verified ChunkStore", () => {
   it("auto-selects a working ChunkStore backend via createChunkStore", async () => {
     const store = await createChunkStore();
     expect(store.backend).toBe("memory");
+  });
+
+  it("hydrates OpfsChunkStore.getStats() from persisted OPFS directory entries on reload", async () => {
+    const { manifest, c0, c1, artId } = await makeFixtureManifest();
+
+    class MockFileHandle {
+      public readonly kind = "file" as const;
+      public readonly name: string;
+      private data = new Uint8Array(0);
+      public constructor(name: string) {
+        this.name = name;
+      }
+      public async createWritable() {
+        return {
+          write: async (buf: ArrayBuffer) => {
+            this.data = new Uint8Array(buf.slice(0));
+          },
+          close: async () => {},
+          abort: async () => {},
+        };
+      }
+      public async getFile() {
+        const snapshot = this.data;
+        return {
+          size: snapshot.byteLength,
+          arrayBuffer: async () =>
+            snapshot.buffer.slice(
+              snapshot.byteOffset,
+              snapshot.byteOffset + snapshot.byteLength,
+            ),
+        };
+      }
+    }
+
+    class MockDirHandle {
+      public readonly kind = "directory" as const;
+      public readonly name: string;
+      private readonly dirs = new Map<string, MockDirHandle>();
+      private readonly files = new Map<string, MockFileHandle>();
+      public constructor(name: string) {
+        this.name = name;
+      }
+      public async getDirectoryHandle(name: string, opts?: { create?: boolean }) {
+        let dir = this.dirs.get(name);
+        if (!dir) {
+          if (!opts?.create) {
+            throw new Error(`directory not found: ${name}`);
+          }
+          dir = new MockDirHandle(name);
+          this.dirs.set(name, dir);
+        }
+        return dir;
+      }
+      public async getFileHandle(name: string, opts?: { create?: boolean }) {
+        let file = this.files.get(name);
+        if (!file) {
+          if (!opts?.create) {
+            throw new Error(`file not found: ${name}`);
+          }
+          file = new MockFileHandle(name);
+          this.files.set(name, file);
+        }
+        return file;
+      }
+      public async removeEntry(name: string) {
+        this.dirs.delete(name);
+        this.files.delete(name);
+      }
+      public async *values() {
+        for (const d of this.dirs.values()) {
+          yield d;
+        }
+        for (const f of this.files.values()) {
+          yield f;
+        }
+      }
+    }
+
+    const mockRoot = new MockDirHandle("opfs-root");
+    const origNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        storage: {
+          getDirectory: async () => mockRoot,
+        },
+      },
+    });
+
+    try {
+      const store1 = new OpfsChunkStore({ rootDirName: "opfs-reload-test" });
+      await store1.putVerifiedChunk(manifest, 0, c0);
+      await store1.putVerifiedChunk(manifest, 1, c1);
+
+      // Simulate page reload with a fresh OpfsChunkStore instance (empty in-memory sizes map)
+      const store2 = new OpfsChunkStore({ rootDirName: "opfs-reload-test" });
+      const stats = await store2.getStats();
+      expect(stats).toEqual({
+        backend: "opfs",
+        chunkCount: 2,
+        totalBytes: c0.byteLength + c1.byteLength,
+      });
+
+      await store2.deleteArtifact(artId);
+      const afterDelete = await store2.getStats();
+      expect(afterDelete).toEqual({
+        backend: "opfs",
+        chunkCount: 0,
+        totalBytes: 0,
+      });
+    } finally {
+      if (origNavigator) {
+        Object.defineProperty(globalThis, "navigator", origNavigator);
+      } else {
+        delete (globalThis as { navigator?: unknown }).navigator;
+      }
+    }
   });
 });

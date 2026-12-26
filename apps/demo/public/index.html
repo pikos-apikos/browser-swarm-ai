@@ -4,6 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Browser Swarm AI — Phase 1 &amp; Phase 2 WebRTC Swarm Demo</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
@@ -11,6 +12,9 @@
       <header>
         <h1>Browser Swarm AI — WebRTC Swarm &amp; Mode A Directory Demo</h1>
         <p>64 KiB SCTP-paced WebRTC DataChannels + Web Crypto SHA-256 + Quota-Checked Cache + Mode A/D/E Capability Runtime</p>
+        <p class="onboarding-hint">
+          <strong>Quick start:</strong> Open two tabs with the same Tracker URL and Room ID — click <em>Start Seeder</em> in Tab 1, then <em>Start Swarm Download</em> in Tab 2 (or check <em>Allow Degraded HTTP Fallback</em> for single-tab mode). <em>Run Local Inference</em> unlocks automatically once all 8 verified chunks are cached locally.
+        </p>
       </header>
 
       <section class="panel controls">
@@ -39,7 +43,10 @@
           <button id="btn-toggle-hidden" type="button">Toggle Hidden Tab Simulation</button>
           <button id="btn-query-directory" type="button">Query Mode A Directory</button>
           <button id="btn-remote-infer" type="button" disabled>Run Remote Inference (Mode A)</button>
+          <button id="btn-stop" type="button" class="btn-secondary" disabled>Stop / Disconnect</button>
+          <button id="btn-clear-cache" type="button" class="btn-danger">Clear Local Cache</button>
         </div>
+        <p id="validation-error" class="alert" role="alert"></p>
       </section>
 
       <section class="panel status-grid">

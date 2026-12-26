@@ -100,7 +100,8 @@ export async function downloadVerifiedArtifact(
 
   let bytesDownloaded = 0;
   let fallbackChunksUsed = 0;
-  let fallbackMode: FallbackMode = "swarm-multi-peer";
+  let fallbackMode: FallbackMode =
+    pending.size === 0 ? "local-only" : "swarm-multi-peer";
 
   const updateFallbackMode = (next: FallbackMode) => {
     if (fallbackMode !== next) {

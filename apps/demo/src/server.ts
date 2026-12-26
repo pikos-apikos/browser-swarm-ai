@@ -23,6 +23,11 @@ const MIME_BY_PATH = new Map<string, string>([
 
 const CSP_HEADER = "default-src 'self'; connect-src 'self' ws: wss:";
 
+const FAVICON_SVG = Buffer.from(
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#1f6feb"/><circle cx="10" cy="16" r="3" fill="#ffffff"/><circle cx="22" cy="10" r="3" fill="#ffffff"/><circle cx="22" cy="22" r="3" fill="#ffffff"/><path d="M12.5 14.8L19.5 11.2M12.5 17.2L19.5 20.8" stroke="#ffffff" stroke-width="2"/></svg>`,
+  "utf8",
+);
+
 /**
  * Self-contained HTTP server serving the bundled zero-CDN browser demo and
  * the degraded single-peer HTTP fallback chunk endpoints.
@@ -54,6 +59,17 @@ export function createDemoHttpServer(options: {
 
             const urlObj = new URL(req.url ?? "/", `http://${host}`);
             const pathname = urlObj.pathname;
+
+            if (pathname === "/favicon.ico" || pathname === "/favicon.svg") {
+              res.writeHead(200, {
+                "Content-Type": "image/svg+xml; charset=utf-8",
+                "Content-Length": String(FAVICON_SVG.byteLength),
+                "Cache-Control": "public, max-age=86400",
+                "X-Content-Type-Options": "nosniff",
+              });
+              res.end(method === "HEAD" ? undefined : FAVICON_SVG);
+              return;
+            }
 
             const fallbackMatch = /^\/fallback\/chunks\/(\d+)$/.exec(pathname);
             if (fallbackMatch) {

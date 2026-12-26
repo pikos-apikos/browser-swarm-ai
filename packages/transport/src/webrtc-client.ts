@@ -152,7 +152,7 @@ interface RemotePeerSession extends PeerChunkSource {
   >;
   readonly pendingInferences: Map<string, PendingInferCall>;
   readonly readyPromise: Promise<void>;
-  markReady: () => void;
+  notifyConnected: () => void;
   rejectPendingRequests: (reason: string) => void;
 }
 
@@ -706,11 +706,21 @@ export class WebRtcSwarmClient {
     >();
     const pendingInferences = new Map<string, PendingInferCall>();
     let disconnected = false;
+    let connectedNotified = false;
 
     let markReady = () => {};
     const readyPromise = new Promise<void>((resolve) => {
       markReady = resolve;
     });
+
+    const notifyConnected = () => {
+      if (connectedNotified || disconnected) {
+        return;
+      }
+      connectedNotified = true;
+      markReady();
+      this.options.onPeerConnected?.(peerId);
+    };
 
     const rejectPendingRequests = (reason: string) => {
       for (const [idx, req] of Array.from(pendingRequests.entries())) {
@@ -740,7 +750,7 @@ export class WebRtcSwarmClient {
       pendingRequests,
       pendingInferences,
       readyPromise,
-      markReady,
+      notifyConnected,
       rejectPendingRequests,
       isOpen: () => !disconnected && pacer.getOpenChannelCount() > 0,
       hasChunk: (idx: number) => availableChunks.has(idx),
@@ -840,8 +850,7 @@ export class WebRtcSwarmClient {
     session.pacer.addChannel(channelLike);
 
     dc.addEventListener("open", () => {
-      session.markReady();
-      this.options.onPeerConnected?.(session.peerId);
+      session.notifyConnected();
     });
 
     dc.addEventListener("close", () => {

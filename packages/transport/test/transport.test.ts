@@ -379,4 +379,26 @@ describe("Swarm downloader: bad-peer rejection and degraded fallback", () => {
       assembleVerifiedArtifact(manifest, tamperedStore),
     ).rejects.toThrow(/failed SHA-256 revalidation/);
   });
+
+  it("reports local-only mode and cache source when all chunks are already verified locally", async () => {
+    const { manifest, chunks } = await makeMultiChunkArtifact(3, 1024);
+    const store = new MemoryChunkStore();
+    for (let i = 0; i < chunks.length; i += 1) {
+      await store.putVerifiedChunk(manifest, i, chunks[i]!);
+    }
+
+    const sources: string[] = [];
+    const result = await downloadVerifiedArtifact({
+      manifest,
+      store,
+      peers: new Map(),
+      onChunkVerified: (evt) => sources.push(evt.source),
+    });
+
+    expect(result.verifiedChunks).toBe(3);
+    expect(result.bytesDownloaded).toBe(0);
+    expect(result.fallbackChunksUsed).toBe(0);
+    expect(result.fallbackMode).toBe("local-only");
+    expect(sources).toEqual(["cache", "cache", "cache"]);
+  });
 });
