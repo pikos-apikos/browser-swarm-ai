@@ -7,13 +7,19 @@ import {
 } from "@browser-swarm-ai/capability";
 import {
   isSafeIdentifier,
+  parseManifest,
   sha256Hex,
   verifyManifestChunk,
   type ArtifactManifestV1,
 } from "@browser-swarm-ai/protocol";
 import {
   createBrowserRuntime,
+  loadAndCompileLiteRt,
+  verifyAdapterBytes,
+  type AdapterManifestV1,
   type BrowserRuntime,
+  type LiteRtCompiledHandle,
+  type LiteRtTopKPrediction,
   type LoadedModelHandle,
 } from "@browser-swarm-ai/runtime-browser";
 import {
@@ -29,13 +35,18 @@ import {
   type DirectoryMode,
 } from "@browser-swarm-ai/transport";
 import {
-  DEMO_CHUNK_COUNT,
   DEMO_MODEL_ID,
   buildDeterministicMicroModelBytes,
   buildDeterministicMicroModelManifest,
   runLocalMicroInference,
   sliceMicroModelChunk,
 } from "./micro-model.js";
+import {
+  REAL_MODEL_CHUNK_SIZE,
+  REAL_MODEL_EXPECTED_SHA256,
+  REAL_MODEL_ID,
+  sliceModelChunk,
+} from "./real-model.js";
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -134,13 +145,31 @@ function deriveDirectoryModes(
 }
 
 const params = new URLSearchParams(window.location.search);
+const isRealModelMode = params.get("model") === "mobilenet-v3-small";
+const corruptNextFromQuery = params.get("corruptNext") === "1";
+const disconnectAfterChunksRaw = params.get("disconnectAfterChunks");
+const disconnectAfterChunks =
+  disconnectAfterChunksRaw && /^\d+$/.test(disconnectAfterChunksRaw)
+    ? Number.parseInt(disconnectAfterChunksRaw, 10)
+    : null;
+const minPeersRaw = params.get("minPeers");
+const minPeers =
+  minPeersRaw && /^\d+$/.test(minPeersRaw)
+    ? Math.max(1, Math.min(8, Number.parseInt(minPeersRaw, 10)))
+    : 1;
 const defaultTrackerUrl =
   params.get("tracker") ??
   `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.hostname}:8787`;
 const rawRoom = params.get("room");
 const defaultRoomId =
-  rawRoom && isSafeIdentifier(rawRoom) ? rawRoom : DEMO_MODEL_ID;
-const defaultFallbackBase = resolveSafeFallbackBase(params.get("fallback"));
+  rawRoom && isSafeIdentifier(rawRoom)
+    ? rawRoom
+    : isRealModelMode
+      ? REAL_MODEL_ID
+      : DEMO_MODEL_ID;
+const defaultFallbackBase = resolveSafeFallbackBase(
+  params.get("fallback") ?? (isRealModelMode ? "/fallback/real" : null),
+);
 const storeNamespace = resolveStoreNamespace(params.get("ns"));
 
 const trackerInput = byId<HTMLInputElement>("tracker-url");
@@ -186,12 +215,145 @@ let manifest: ArtifactManifestV1 | null = null;
 let client: WebRtcSwarmClient | null = null;
 let runtime: BrowserRuntime | null = null;
 let loadedModelHandle: LoadedModelHandle | null = null;
+let liteRtHandle: LiteRtCompiledHandle | null = null;
 let visibilityController: VisibilityRoleController | null = null;
 let heartbeatInterval: ReturnType<typeof setInterval> | null = null;
 let workerStarted = false;
 let discoveredEntries: readonly DirectoryEntry[] = [];
 let assembledBytes: Uint8Array | null = null;
 const chunkCells: HTMLElement[] = [];
+
+interface RealInferenceTelemetry {
+  readonly modelId: string;
+  readonly modelSha256: string;
+  readonly accelerator: "webgpu" | "wasm";
+  readonly inputShape: readonly number[];
+  readonly outputShape: readonly number[];
+  readonly coldCompileLatencyMs: number;
+  readonly warmInferenceLatencyMs: number;
+  readonly logits: readonly number[];
+  readonly top5Classes: readonly LiteRtTopKPrediction[];
+}
+
+interface TransferTelemetry {
+  readonly totalChunks: number;
+  readonly totalBytes: number;
+  readonly p2pChunks: number;
+  readonly fallbackChunks: number;
+  readonly cacheChunks: number;
+  readonly bannedPeers: readonly string[];
+  readonly corruptRejections: readonly {
+    readonly peerId: string;
+    readonly chunkIndex: number;
+    readonly reason: string;
+  }[];
+  readonly transferLatencyMs: number;
+  readonly throughputKBps: number;
+}
+
+let lastRealInference: RealInferenceTelemetry | null = null;
+let lastTransferTelemetry: TransferTelemetry | null = null;
+
+function disposeLiteRt(): void {
+  if (liteRtHandle) {
+    liteRtHandle.dispose();
+    liteRtHandle = null;
+  }
+}
+
+async function fetchRealModelBytesForSeeding(): Promise<Uint8Array> {
+  const resp = await fetch("/models/mobilenet-v3-small/model.tflite");
+  if (!resp.ok) {
+    throw new Error(`failed to fetch real model for seeding: HTTP ${resp.status}`);
+  }
+  const bytes = new Uint8Array(await resp.arrayBuffer());
+  const actualSha = await sha256Hex(bytes);
+  if (actualSha !== REAL_MODEL_EXPECTED_SHA256) {
+    throw new Error(
+      `real model SHA-256 mismatch: expected ${REAL_MODEL_EXPECTED_SHA256}, got ${actualSha}`,
+    );
+  }
+  return bytes;
+}
+
+async function compileAndRunRealInference(
+  verifiedBytes: Uint8Array,
+  seed = 42,
+): Promise<RealInferenceTelemetry> {
+  if (!liteRtHandle) {
+    liteRtHandle = await loadAndCompileLiteRt(verifiedBytes, {
+      wasmPath: "/wasm/",
+      accelerator: "webgpu",
+    });
+    runtimeBackendEl.textContent = `litert-${liteRtHandle.accelerator}`;
+    // Initial warmup pass so warmInferenceLatencyMs reflects steady-state execution
+    await liteRtHandle.runDeterministicImage({ seed, topK: 5 });
+  }
+
+  const result = await liteRtHandle.runDeterministicImage({ seed, topK: 5 });
+  const telemetry: RealInferenceTelemetry = {
+    modelId: manifest?.modelId ?? REAL_MODEL_ID,
+    modelSha256: liteRtHandle.modelBytesSha256,
+    accelerator: result.accelerator,
+    inputShape: result.inputShape,
+    outputShape: result.outputShape,
+    coldCompileLatencyMs: Number(result.coldCompileLatencyMs.toFixed(2)),
+    warmInferenceLatencyMs: Number(result.warmInferenceLatencyMs.toFixed(2)),
+    logits: Array.from(result.logits),
+    top5Classes: result.topK,
+  };
+  lastRealInference = telemetry;
+
+  const top5Summary = telemetry.top5Classes
+    .map(
+      (c) =>
+        `#${c.classId}(logit=${c.logit.toFixed(4)},p=${(c.probability * 100).toFixed(2)}%)`,
+    )
+    .join(", ");
+  inferenceOutputEl.textContent = [
+    `[litert-${telemetry.accelerator}] model=${telemetry.modelId} sha256=${telemetry.modelSha256}`,
+    `inputShape=[${telemetry.inputShape.join(",")}] outputShape=[${telemetry.outputShape.join(",")}]`,
+    `coldCompileMs=${telemetry.coldCompileLatencyMs} warmInferMs=${telemetry.warmInferenceLatencyMs}`,
+    `top5: ${top5Summary}`,
+  ].join("\n");
+
+  return telemetry;
+}
+
+declare global {
+  interface Window {
+    __BSA_DEMO__?: {
+      getLastRealInference: () => RealInferenceTelemetry | null;
+      getLastTransferTelemetry: () => TransferTelemetry | null;
+      runRealInferenceAgain: (seed?: number) => Promise<RealInferenceTelemetry>;
+      verifyAdapter: (
+        adapterManifest: AdapterManifestV1,
+        adapterBytes: number[],
+        loadedBaseModelDigest: string,
+      ) => ReturnType<typeof verifyAdapterBytes>;
+      getAssembledModelSha256: () => Promise<string | null>;
+    };
+  }
+}
+
+window.__BSA_DEMO__ = {
+  getLastRealInference: () => lastRealInference,
+  getLastTransferTelemetry: () => lastTransferTelemetry,
+  runRealInferenceAgain: async (seed = 42) => {
+    if (!assembledBytes) {
+      throw new Error("no verified model bytes assembled");
+    }
+    return compileAndRunRealInference(assembledBytes, seed);
+  },
+  verifyAdapter: async (adapterManifest, adapterBytes, loadedBaseModelDigest) =>
+    verifyAdapterBytes(
+      adapterManifest,
+      new Uint8Array(adapterBytes),
+      loadedBaseModelDigest,
+    ),
+  getAssembledModelSha256: async () =>
+    assembledBytes ? sha256Hex(assembledBytes) : null,
+};
 
 let sessionGeneration = 0;
 let activeAbortController: AbortController | null = null;
@@ -404,7 +566,17 @@ async function init(): Promise<void> {
   store = await createChunkStore({ namespace: storeNamespace });
   storageBackendEl.textContent = store.backend;
 
-  manifest = await buildDeterministicMicroModelManifest();
+  if (isRealModelMode) {
+    const resp = await fetch("/models/mobilenet-v3-small/manifest.json");
+    if (!resp.ok) {
+      throw new Error(
+        `failed to load real model manifest: HTTP ${resp.status}`,
+      );
+    }
+    manifest = parseManifest(await resp.json());
+  } else {
+    manifest = await buildDeterministicMicroModelManifest();
+  }
   manifestEl.textContent = JSON.stringify(
     {
       modelId: manifest.modelId,
@@ -434,7 +606,7 @@ async function init(): Promise<void> {
 
   setStatus("ready");
   appendLog(
-    `Initialized with ${store.backend} store, ${runtime.backend} runtime, and ${DEMO_CHUNK_COUNT}x64 KiB manifest.`,
+    `Initialized with ${store.backend} store, ${runtime.backend} runtime, and ${manifest.chunks.length}x64 KiB manifest (${manifest.modelId}).`,
   );
 }
 
@@ -461,16 +633,32 @@ btnSeed.addEventListener("click", () => {
     btnStop.disabled = false;
     setStatus("seeding-init");
 
-    const modelBytes = buildDeterministicMicroModelBytes();
-    for (let i = 0; i < manifest.chunks.length; i += 1) {
+    let modelBytes: Uint8Array;
+    try {
+      modelBytes = isRealModelMode
+        ? await fetchRealModelBytesForSeeding()
+        : buildDeterministicMicroModelBytes();
+      for (let i = 0; i < manifest.chunks.length; i += 1) {
+        if (!isCurrent(gen)) return;
+        const slice = isRealModelMode
+          ? sliceModelChunk(modelBytes, i, REAL_MODEL_CHUNK_SIZE)
+          : sliceMicroModelChunk(modelBytes, i);
+        await store.putVerifiedChunk(manifest, i, slice);
+        if (!isCurrent(gen)) return;
+        markChunk(i, "seeded", "seeded");
+      }
+      await refreshCacheStats();
       if (!isCurrent(gen)) return;
-      const slice = sliceMicroModelChunk(modelBytes, i);
-      await store.putVerifiedChunk(manifest, i, slice);
+    } catch (err) {
       if (!isCurrent(gen)) return;
-      markChunk(i, "seeded", "seeded");
+      const msg = err instanceof Error ? err.message : String(err);
+      setStatus("error");
+      setRejectionAlert(`Seeder initialization failed: ${msg}`);
+      appendLog(`Seeder initialization failed: ${msg}`);
+      setPrimaryActionsDisabled(false);
+      btnStop.disabled = true;
+      return;
     }
-    await refreshCacheStats();
-    if (!isCurrent(gen)) return;
     assembledBytes = modelBytes;
     btnInfer.disabled = false;
 
@@ -493,9 +681,18 @@ btnSeed.addEventListener("click", () => {
     });
     client = nextClient;
 
-    if (corruptToggle.checked) {
+    if (corruptNextFromQuery) {
+      nextClient.setInjectCorruptChunkOnce("next");
+      appendLog("Corrupt-chunk injection armed for next served chunk.");
+    } else if (corruptToggle.checked) {
       nextClient.setInjectCorruptChunkOnce(0);
       appendLog("Corrupt-chunk injection armed for chunk #0.");
+    }
+    if (disconnectAfterChunks !== null && disconnectAfterChunks > 0) {
+      nextClient.setDisconnectAfterServingChunks(disconnectAfterChunks);
+      appendLog(
+        `Mid-transfer disconnect armed after serving ${disconnectAfterChunks} chunks.`,
+      );
     }
 
     try {
@@ -550,25 +747,45 @@ btnStartWorker.addEventListener("click", () => {
     btnStop.disabled = false;
     setStatus("worker-init");
 
-    const modelBytes = buildDeterministicMicroModelBytes();
-    for (let i = 0; i < manifest.chunks.length; i += 1) {
+    let modelBytes: Uint8Array;
+    try {
+      modelBytes = isRealModelMode
+        ? await fetchRealModelBytesForSeeding()
+        : buildDeterministicMicroModelBytes();
+      for (let i = 0; i < manifest.chunks.length; i += 1) {
+        if (!isCurrent(gen)) return;
+        const slice = isRealModelMode
+          ? sliceModelChunk(modelBytes, i, REAL_MODEL_CHUNK_SIZE)
+          : sliceMicroModelChunk(modelBytes, i);
+        await store.putVerifiedChunk(manifest, i, slice);
+        if (!isCurrent(gen)) return;
+        markChunk(i, "seeded", "seeded");
+      }
+      await refreshCacheStats();
       if (!isCurrent(gen)) return;
-      const slice = sliceMicroModelChunk(modelBytes, i);
-      await store.putVerifiedChunk(manifest, i, slice);
-      if (!isCurrent(gen)) return;
-      markChunk(i, "seeded", "seeded");
-    }
-    await refreshCacheStats();
-    if (!isCurrent(gen)) return;
-    assembledBytes = modelBytes;
-    btnInfer.disabled = false;
+      assembledBytes = modelBytes;
+      btnInfer.disabled = false;
 
-    const handle = await runtime.loadFromChunkStore(manifest, store);
-    if (!isCurrent(gen)) return;
-    loadedModelHandle = handle;
-    appendLog(
-      `Loaded verified model ${loadedModelHandle.modelId} (${loadedModelHandle.modelDigest.slice(0, 12)}) into ${loadedModelHandle.backend}.`,
-    );
+      const handle = await runtime.loadFromChunkStore(manifest, store);
+      if (!isCurrent(gen)) return;
+      loadedModelHandle = handle;
+      appendLog(
+        `Loaded verified model ${loadedModelHandle.modelId} (${loadedModelHandle.modelDigest.slice(0, 12)}) into ${loadedModelHandle.backend}.`,
+      );
+      if (isRealModelMode) {
+        await compileAndRunRealInference(modelBytes);
+        if (!isCurrent(gen)) return;
+      }
+    } catch (err) {
+      if (!isCurrent(gen)) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setStatus("error");
+      setRejectionAlert(`Worker initialization failed: ${msg}`);
+      appendLog(`Worker initialization failed: ${msg}`);
+      setPrimaryActionsDisabled(false);
+      btnStop.disabled = true;
+      return;
+    }
 
     const profile = visibilityController.getProfile();
     const nextClient = new WebRtcSwarmClient({
@@ -581,11 +798,45 @@ btnStartWorker.addEventListener("click", () => {
         isCurrent(gen) &&
         (visibilityController?.getProfile().activeTabEligible ?? false),
       inferenceHandler: async (req) => {
-        if (!isCurrent(gen) || !runtime || !loadedModelHandle) {
+        if (!isCurrent(gen) || !loadedModelHandle) {
           throw new Error("runtime unavailable");
         }
         if (req.modelId !== loadedModelHandle.modelId) {
           throw new Error(`model ${req.modelId} is not loaded`);
+        }
+        if (isRealModelMode) {
+          if (!assembledBytes) {
+            throw new Error("verified real model bytes unavailable");
+          }
+          const realOut = await compileAndRunRealInference(assembledBytes);
+          const top5Summary = realOut.top5Classes
+            .map(
+              (c) =>
+                `#${c.classId}(logit=${c.logit.toFixed(4)},p=${(c.probability * 100).toFixed(2)}%)`,
+            )
+            .join(", ");
+          const outputText = `[litert-${realOut.accelerator}] model=${realOut.modelId} sha256=${realOut.modelSha256.slice(0, 16)} top1=#${realOut.top5Classes[0]?.classId} top5=[${top5Summary}]`;
+          const responseSha256 = await sha256Hex(
+            new TextEncoder().encode(outputText),
+          );
+          const backend =
+            realOut.accelerator === "webgpu" ? "webgpu" : "wasm-fallback";
+          if (isCurrent(gen)) {
+            appendLog(
+              `Served Mode A real LiteRT inference ${req.requestId} via litert-${realOut.accelerator} (top1=#${realOut.top5Classes[0]?.classId}).`,
+            );
+          }
+          return {
+            modelId: realOut.modelId,
+            modelDigest: loadedModelHandle.modelDigest,
+            backend,
+            outputText,
+            responseSha256,
+            elapsedMs: Math.round(realOut.warmInferenceLatencyMs),
+          };
+        }
+        if (!runtime) {
+          throw new Error("runtime unavailable");
         }
         const out = await runtime.infer({
           prompt: req.prompt,
@@ -843,26 +1094,58 @@ btnDownload.addEventListener("click", () => {
     const cachedIndices = await inspectVerifiedCachedChunks(manifest, store, gen);
     if (!isCurrent(gen)) return;
     if (cachedIndices.length === manifest.chunks.length) {
-      for (const idx of cachedIndices) {
-        markChunk(idx, "verified", "ok (cache)");
-      }
-      fallbackModeEl.textContent = "local-cache";
-      const bytes = await assembleVerifiedArtifact(manifest, store);
-      if (!isCurrent(gen)) return;
-      assembledBytes = bytes;
-      await refreshCacheStats();
-      if (!isCurrent(gen)) return;
-      setStatus("verified");
-      btnInfer.disabled = false;
-      btnStop.disabled = true;
-      setPrimaryActionsDisabled(false);
-      appendLog(
-        `Verified ${manifest.chunks.length}/${manifest.chunks.length} chunks directly from local ${store.backend} cache (local-cache, 0 peers needed).`,
-      );
-      if (promptInput.value.trim()) {
-        const out = await runLocalMicroInference(assembledBytes, promptInput.value);
+      try {
+        for (const idx of cachedIndices) {
+          markChunk(idx, "verified", "ok (cache)");
+        }
+        fallbackModeEl.textContent = "local-cache";
+        const bytes = await assembleVerifiedArtifact(manifest, store);
         if (!isCurrent(gen)) return;
-        inferenceOutputEl.textContent = out.summary;
+        assembledBytes = bytes;
+        await refreshCacheStats();
+        if (!isCurrent(gen)) return;
+        lastTransferTelemetry = {
+          totalChunks: manifest.chunks.length,
+          totalBytes: manifest.totalSize,
+          p2pChunks: 0,
+          fallbackChunks: 0,
+          cacheChunks: manifest.chunks.length,
+          bannedPeers: [],
+          corruptRejections: [],
+          transferLatencyMs: 0,
+          throughputKBps: 0,
+        };
+        appendLog(
+          `Verified ${manifest.chunks.length}/${manifest.chunks.length} chunks directly from local ${store.backend} cache (local-cache, 0 peers needed).`,
+        );
+        if (isRealModelMode) {
+          setStatus("compiling");
+          disposeLiteRt();
+          const realOut = await compileAndRunRealInference(assembledBytes);
+          if (!isCurrent(gen)) return;
+          appendLog(
+            `LiteRT (${realOut.accelerator}) compiled from warm cache in ${realOut.coldCompileLatencyMs}ms, warm inference ${realOut.warmInferenceLatencyMs}ms, top1=#${realOut.top5Classes[0]?.classId}.`,
+          );
+        } else if (promptInput.value.trim()) {
+          const out = await runLocalMicroInference(
+            assembledBytes,
+            promptInput.value,
+          );
+          if (!isCurrent(gen)) return;
+          inferenceOutputEl.textContent = out.summary;
+        }
+        setStatus("verified");
+        btnInfer.disabled = false;
+        btnStop.disabled = true;
+        setPrimaryActionsDisabled(false);
+      } catch (err) {
+        if (!isCurrent(gen)) return;
+        const message = err instanceof Error ? err.message : String(err);
+        setStatus("failed-closed");
+        setRejectionAlert(`Warm-cache verification/inference failed: ${message}`);
+        appendLog(`Warm-cache verification/inference failed: ${message}`);
+        setPrimaryActionsDisabled(false);
+        btnStop.disabled = true;
       }
       return;
     }
@@ -944,20 +1227,40 @@ btnDownload.addEventListener("click", () => {
     let hadCorruptRejection = false;
     let corruptChunkIndex: number | null = null;
     let corruptPeerId: string | null = null;
+    const corruptRejections: {
+      readonly peerId: string;
+      readonly chunkIndex: number;
+      readonly reason: string;
+    }[] = [];
+    let p2pChunks = 0;
+    let fallbackChunks = 0;
+    let cacheChunks = 0;
 
     if (trackerConnected && client === nextClient) {
-      const waitMs = useFallback ? 500 : 8_000;
-      const connectedPeers = await nextClient.waitForPeers(1, waitMs);
+      const waitMs = useFallback
+        ? isRealModelMode
+          ? 2_500
+          : 500
+        : 8_000;
+      const connectedPeers = await nextClient.waitForPeers(minPeers, waitMs);
       if (!isCurrent(gen)) return;
       appendLog(`Discovered ${connectedPeers.length} connected WebRTC peer(s).`);
     }
 
     if (!isCurrent(gen)) return;
     setStatus("downloading");
+    const transferStartMs = performance.now();
 
     try {
       const onChunkVerified = (evt: { chunkIndex: number; source: string }) => {
         if (!isCurrent(gen)) return;
+        if (evt.source === "fallback") {
+          fallbackChunks += 1;
+        } else if (evt.source === "cache") {
+          cacheChunks += 1;
+        } else {
+          p2pChunks += 1;
+        }
         markChunk(evt.chunkIndex, "verified", formatChunkLabel(evt.source));
         appendLog(`Chunk #${evt.chunkIndex} SHA-256 verified from ${evt.source}`);
       };
@@ -970,6 +1273,7 @@ btnDownload.addEventListener("click", () => {
         hadCorruptRejection = true;
         corruptChunkIndex = evt.chunkIndex;
         corruptPeerId = evt.peerId;
+        corruptRejections.push(evt);
         markChunk(evt.chunkIndex, "rejected", "corrupt-rejected");
         setRejectionAlert(
           `REJECTED corrupt chunk #${evt.chunkIndex} from ${evt.peerId}: ${evt.reason}`,
@@ -1007,6 +1311,22 @@ btnDownload.addEventListener("click", () => {
 
       if (!isCurrent(gen)) return;
 
+      const transferLatencyMs = Math.max(0.01, performance.now() - transferStartMs);
+      const throughputKBps = Number(
+        (result.bytesDownloaded / 1024 / (transferLatencyMs / 1000)).toFixed(2),
+      );
+      lastTransferTelemetry = {
+        totalChunks: result.totalChunks,
+        totalBytes: manifest.totalSize,
+        p2pChunks,
+        fallbackChunks,
+        cacheChunks,
+        bannedPeers: result.bannedPeers,
+        corruptRejections,
+        transferLatencyMs: Number(transferLatencyMs.toFixed(2)),
+        throughputKBps,
+      };
+
       if (result.fallbackChunksUsed > 0) {
         fallbackModeEl.textContent = "http-fallback";
       } else if (result.bytesDownloaded === 0) {
@@ -1030,15 +1350,24 @@ btnDownload.addEventListener("click", () => {
           "info",
         );
       }
-      setStatus("verified");
-      btnInfer.disabled = false;
-      setPrimaryActionsDisabled(false);
 
-      if (promptInput.value.trim()) {
+      if (isRealModelMode) {
+        setStatus("compiling");
+        disposeLiteRt();
+        const realOut = await compileAndRunRealInference(assembledBytes);
+        if (!isCurrent(gen)) return;
+        appendLog(
+          `LiteRT (${realOut.accelerator}) compiled in ${realOut.coldCompileLatencyMs}ms, warm inference ${realOut.warmInferenceLatencyMs}ms, top1=#${realOut.top5Classes[0]?.classId}.`,
+        );
+      } else if (promptInput.value.trim()) {
         const out = await runLocalMicroInference(assembledBytes, promptInput.value);
         if (!isCurrent(gen)) return;
         inferenceOutputEl.textContent = out.summary;
       }
+
+      setStatus("verified");
+      btnInfer.disabled = false;
+      setPrimaryActionsDisabled(false);
     } catch (err) {
       if (!isCurrent(gen)) return;
       await refreshCacheStats();
@@ -1059,16 +1388,30 @@ btnDownload.addEventListener("click", () => {
 btnInfer.addEventListener("click", () => {
   void (async () => {
     if (!assembledBytes) return;
-    const promptErr = validatePrompt(promptInput.value);
-    if (promptErr) {
-      setValidationError(promptErr);
-      appendLog(`Validation error: ${promptErr}`);
-      return;
+    try {
+      if (isRealModelMode) {
+        setValidationError("");
+        const realOut = await compileAndRunRealInference(assembledBytes);
+        appendLog(
+          `Real LiteRT inference complete: top1=#${realOut.top5Classes[0]?.classId} (${realOut.warmInferenceLatencyMs}ms)`,
+        );
+        return;
+      }
+      const promptErr = validatePrompt(promptInput.value);
+      if (promptErr) {
+        setValidationError(promptErr);
+        appendLog(`Validation error: ${promptErr}`);
+        return;
+      }
+      setValidationError("");
+      const out = await runLocalMicroInference(assembledBytes, promptInput.value);
+      inferenceOutputEl.textContent = out.summary;
+      appendLog(`Local inference complete: ${out.topConcept}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setRejectionAlert(`Local inference failed: ${msg}`);
+      appendLog(`Local inference failed: ${msg}`);
     }
-    setValidationError("");
-    const out = await runLocalMicroInference(assembledBytes, promptInput.value);
-    inferenceOutputEl.textContent = out.summary;
-    appendLog(`Local inference complete: ${out.topConcept}`);
   })();
 });
 
@@ -1092,6 +1435,9 @@ btnClearCache.addEventListener("click", () => {
     if (!isCurrent(gen)) return;
     assembledBytes = null;
     loadedModelHandle = null;
+    disposeLiteRt();
+    lastRealInference = null;
+    lastTransferTelemetry = null;
     btnInfer.disabled = true;
     btnRemoteInfer.disabled = true;
     fallbackModeEl.textContent = "idle";
@@ -1110,6 +1456,7 @@ btnClearCache.addEventListener("click", () => {
 
 window.addEventListener("beforeunload", () => {
   cancelActiveSession();
+  disposeLiteRt();
   visibilityController?.dispose();
   runtime?.dispose();
 });

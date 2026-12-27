@@ -11,7 +11,8 @@
     "@browser-swarm-ai/runtime-browser": "0.1.0",
     "@browser-swarm-ai/storage": "0.1.0",
     "@browser-swarm-ai/tracker": "0.1.0",
-    "@browser-swarm-ai/transport": "0.1.0"
+    "@browser-swarm-ai/transport": "0.1.0",
+    "@litertjs/core": "^2.6.0"
   },
   "scripts": {
     "build": "node scripts/build.mjs",

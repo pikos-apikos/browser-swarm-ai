@@ -58,13 +58,17 @@ function constantTimeEqual(a: string, b: string): boolean {
 
 function toBufferSource(data: Uint8Array | ArrayBuffer): Uint8Array<ArrayBuffer> {
   if (data instanceof ArrayBuffer) {
-    return new Uint8Array(data);
+    return new Uint8Array(data) as Uint8Array<ArrayBuffer>;
   }
   if (data.buffer instanceof ArrayBuffer) {
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    return new Uint8Array(
+      data.buffer,
+      data.byteOffset,
+      data.byteLength,
+    ) as Uint8Array<ArrayBuffer>;
   }
   // Copy if backed by SharedArrayBuffer so Web Crypto digest accepts it cleanly.
-  const copy = new Uint8Array(data.byteLength);
+  const copy = new Uint8Array(new ArrayBuffer(data.byteLength)) as Uint8Array<ArrayBuffer>;
   copy.set(data);
   return copy;
 }

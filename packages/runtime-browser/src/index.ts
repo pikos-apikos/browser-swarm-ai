@@ -16,6 +16,19 @@ export {
 } from "./adapter-verification.js";
 
 export {
+  buildDeterministicRgbTensor,
+  computeTopKFromLogits,
+  ensureLiteRtInitialized,
+  loadAndCompileLiteRt,
+  maxAbsDiff,
+  type LiteRtAccelerator,
+  type LiteRtCompileOptions,
+  type LiteRtCompiledHandle,
+  type LiteRtTensorInferenceResult,
+  type LiteRtTopKPrediction,
+} from "./litert-runtime.js";
+
+export {
   MAX_RUNTIME_PROMPT_BYTES,
   createBrowserRuntime,
   createDeterministicWasmFallbackEngine,

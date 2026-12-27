@@ -18,10 +18,11 @@
     "apps/demo"
   ],
   "scripts": {
+    "fetch:model": "node scripts/fetch-real-model.mjs",
     "build:demo": "npm run build -w @browser-swarm-ai/demo",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "vitest run",
-    "test:e2e": "npm run build:demo && playwright test --config apps/demo/playwright.config.ts",
+    "test:e2e": "npm run fetch:model && npm run build:demo && playwright test --config apps/demo/playwright.config.ts",
     "spec:check": "allium check specs && allium analyse specs"
   },
   "devDependencies": {

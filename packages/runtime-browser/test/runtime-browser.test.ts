@@ -7,7 +7,10 @@ import {
 } from "@browser-swarm-ai/protocol";
 import { MemoryChunkStore, type ChunkStore } from "@browser-swarm-ai/storage";
 import {
+  buildDeterministicRgbTensor,
+  computeTopKFromLogits,
   createBrowserRuntime,
+  maxAbsDiff,
   parseAdapterManifest,
   safeParseAdapterManifest,
   verifyAdapterBytes,
@@ -392,5 +395,27 @@ describe("@browser-swarm-ai/runtime-browser", () => {
     await expect(loadA).rejects.toThrow(/disposed or reloaded/);
     const afterOverlapOut = await overlapRt.infer({ prompt: "B still alive" });
     expect(afterOverlapOut.outputText).toContain("[wasm-fallback]");
+  });
+
+  it("generates deterministic NCHW/NHWC RGB tensors, computes stable softmax top-K, and measures maxAbsDiff", () => {
+    const nchwA = buildDeterministicRgbTensor([1, 3, 224, 224], 42);
+    const nchwB = buildDeterministicRgbTensor([1, 3, 224, 224], 42);
+    expect(nchwA.length).toBe(1 * 3 * 224 * 224);
+    expect(maxAbsDiff(nchwA, nchwB)).toBe(0);
+
+    const nhwc = buildDeterministicRgbTensor([1, 224, 224, 3], 42);
+    expect(nhwc.length).toBe(1 * 224 * 224 * 3);
+    // Same pixel (0,0) RGB values across NCHW and NHWC layouts
+    expect(nhwc[0]).toBeCloseTo(nchwA[0]!, 6);
+    expect(nhwc[1]).toBeCloseTo(nchwA[224 * 224]!, 6);
+    expect(nhwc[2]).toBeCloseTo(nchwA[2 * 224 * 224]!, 6);
+
+    const top3 = computeTopKFromLogits([0.1, 4.5, -1.2, 2.3, 4.51], 3);
+    expect(top3.map((p) => p.classId)).toEqual([4, 1, 3]);
+    expect(top3[0]!.probability).toBeGreaterThan(0.4);
+    expect(top3[0]!.probability).toBeLessThanOrEqual(1);
+
+    expect(() => computeTopKFromLogits([1, Number.NaN])).toThrow(/non-finite/);
+    expect(maxAbsDiff([1.0, 2.0], [1.000001, 2.0])).toBeLessThanOrEqual(1e-5);
   });
 });
