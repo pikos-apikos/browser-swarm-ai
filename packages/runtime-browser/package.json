@@ -12,7 +12,8 @@
   },
   "dependencies": {
     "@browser-swarm-ai/protocol": "0.1.0",
-    "@browser-swarm-ai/storage": "0.1.0"
+    "@browser-swarm-ai/storage": "0.1.0",
+    "@litertjs/core": "^2.6.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"

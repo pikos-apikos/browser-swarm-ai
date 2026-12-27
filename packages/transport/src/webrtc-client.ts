@@ -197,7 +197,9 @@ export class WebRtcSwarmClient {
   private localPeerId: string | null = null;
   private closed = false;
   private readonly peerWaiters: Array<() => void> = [];
-  private corruptChunkOnceIndex: number | null = null;
+  private corruptChunkOnceIndex: number | "next" | null = null;
+  private disconnectAfterServingChunks: number | null = null;
+  private servedChunkCount = 0;
   private corruptInferenceOnce = false;
   private inferSeqCounter = 0;
   private inFlightInferences = 0;
@@ -222,11 +224,21 @@ export class WebRtcSwarmClient {
 
   /**
    * Test hook for the Corrupt-Chunk Injection Demo: flips 1 bit on the next
-   * outgoing CHUNK_RESPONSE for `chunkIndex` so Leecher SHA-256 rejection can
-   * be observed live over a real WebRTC DataChannel.
+   * outgoing CHUNK_RESPONSE for `chunkIndex` (or `"next"` for whichever chunk
+   * is requested next) so Leecher SHA-256 rejection can be observed live over
+   * a real WebRTC DataChannel.
    */
-  public setInjectCorruptChunkOnce(chunkIndex: number | null): void {
+  public setInjectCorruptChunkOnce(chunkIndex: number | "next" | null): void {
     this.corruptChunkOnceIndex = chunkIndex;
+  }
+
+  /**
+   * Chaos test hook: closes this peer's WebRTC connections abruptly after
+   * serving `limit` chunks so mid-transfer failover can be verified deterministically.
+   */
+  public setDisconnectAfterServingChunks(limit: number | null): void {
+    this.disconnectAfterServingChunks = limit;
+    this.servedChunkCount = 0;
   }
 
   /**
@@ -982,7 +994,10 @@ export class WebRtcSwarmClient {
         }
 
         let payload = chunk;
-        if (this.corruptChunkOnceIndex === frame.chunkIndex) {
+        if (
+          this.corruptChunkOnceIndex === "next" ||
+          this.corruptChunkOnceIndex === frame.chunkIndex
+        ) {
           this.corruptChunkOnceIndex = null;
           payload = new Uint8Array(chunk);
           payload[0] = (payload[0]! ^ 0x01) & 0xff;
@@ -995,6 +1010,14 @@ export class WebRtcSwarmClient {
             payload,
           }),
         );
+
+        if (this.disconnectAfterServingChunks !== null) {
+          this.servedChunkCount += 1;
+          if (this.servedChunkCount >= this.disconnectAfterServingChunks) {
+            this.disconnectAfterServingChunks = null;
+            this.close();
+          }
+        }
       } catch {
         // Remote peer disconnected or closed DataChannel while serving chunk
       }
