@@ -70,13 +70,17 @@ export function createDemoHttpServer(options: {
   const microModelBytes = buildDeterministicMicroModelBytes();
 
   let server: Server | null = null;
-  let realModelCachePromise: Promise<LoadedRealModel | null> | null = null;
+  let cachedRealModel: LoadedRealModel | null = null;
+  let inFlightRealModel: Promise<LoadedRealModel | null> | null = null;
 
   function loadRealModelOnce(): Promise<LoadedRealModel | null> {
-    if (realModelCachePromise) {
-      return realModelCachePromise;
+    if (cachedRealModel) {
+      return Promise.resolve(cachedRealModel);
     }
-    realModelCachePromise = (async () => {
+    if (inFlightRealModel) {
+      return inFlightRealModel;
+    }
+    inFlightRealModel = (async () => {
       try {
         const buf = await readFile(realModelPath);
         const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -88,15 +92,18 @@ export function createDemoHttpServer(options: {
         }
         const manifest = await buildManifestFromModelBytes(bytes);
         const manifestJson = Buffer.from(JSON.stringify(manifest), "utf8");
-        return { bytes, sha256: digest, manifest, manifestJson };
+        cachedRealModel = { bytes, sha256: digest, manifest, manifestJson };
+        return cachedRealModel;
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
           return null;
         }
         throw err;
+      } finally {
+        inFlightRealModel = null;
       }
     })();
-    return realModelCachePromise;
+    return inFlightRealModel;
   }
 
   return {
@@ -271,8 +278,12 @@ export function createDemoHttpServer(options: {
             });
             res.end(method === "HEAD" ? undefined : contents);
           })().catch(() => {
-            res.writeHead(500);
-            res.end("internal server error");
+            if (!res.headersSent) {
+              res.writeHead(500);
+              res.end("internal server error");
+            } else if (!res.writableEnded) {
+              res.end();
+            }
           });
         });
 

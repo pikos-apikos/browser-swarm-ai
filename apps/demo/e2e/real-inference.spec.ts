@@ -265,6 +265,45 @@ test.describe.serial("Day 3 Real Quantized MobileNet-v3-small LiteRT.js WebRTC P
     );
     goldenLogits = leecherInfer1!.logits;
 
+    // Mode A remote inference over WebRTC against real-mode Full Worker (Tab A) returns real LiteRT output
+    await leecherPage.locator("#btn-query-directory").click();
+    await expect(leecherPage.locator("#directory-view")).toContainText(
+      REAL_MODEL_ID,
+      { timeout: 10_000 },
+    );
+    await leecherPage.locator("#btn-remote-infer").click();
+    await expect(leecherPage.locator("#status-badge")).toHaveText("remote-verified", {
+      timeout: 20_000,
+    });
+    const remoteOut = await leecherPage.locator("#remote-inference-output").textContent();
+    expect(remoteOut).toContain("[mode-a-remote] verified=true");
+    expect(remoteOut).toContain("[litert-");
+    expect(remoteOut).toContain(`top1=#${leecherInfer1!.top5Classes[0]!.classId}`);
+    expect(remoteOut).not.toContain("[wasm-fallback]");
+
+    // Warm-cache reload: reload Tab B and click Start Swarm Download -> compiles & runs real LiteRT from local OPFS/IDB cache
+    await leecherPage.reload();
+    await expect(leecherPage.locator("#status-badge")).toHaveText("ready", {
+      timeout: 15_000,
+    });
+    await leecherPage.locator("#btn-download").click();
+    await expect(leecherPage.locator("#status-badge")).toHaveText("verified", {
+      timeout: 30_000,
+    });
+    await expect(leecherPage.locator("#fallback-mode")).toHaveText("local-cache");
+    const warmTransfer = await leecherPage.evaluate(() =>
+      window.__BSA_DEMO__!.getLastTransferTelemetry(),
+    );
+    expect(warmTransfer).not.toBeNull();
+    expect(warmTransfer!.cacheChunks).toBe(42);
+    expect(warmTransfer!.p2pChunks).toBe(0);
+    const warmInfer = await leecherPage.evaluate(() =>
+      window.__BSA_DEMO__!.getLastRealInference(),
+    );
+    expect(warmInfer).not.toBeNull();
+    assertValidMobileNetLogits(warmInfer!);
+    expect(maxAbsDiff(goldenLogits, warmInfer!.logits)).toBeLessThanOrEqual(1e-5);
+
     // Record benchmark metrics
     benchmark.modelSha256 = leecherInfer1!.modelSha256;
     benchmark.accelerator = leecherInfer1!.accelerator;
@@ -314,7 +353,7 @@ test.describe.serial("Day 3 Real Quantized MobileNet-v3-small LiteRT.js WebRTC P
       `${demoUrl}/?model=mobilenet-v3-small&tracker=${encodeURIComponent(trackerUrl)}&room=${encodeURIComponent(room)}&ns=e2e-mal-a`,
     );
     await leecherPage.goto(
-      `${demoUrl}/?model=mobilenet-v3-small&tracker=${encodeURIComponent(trackerUrl)}&room=${encodeURIComponent(room)}&ns=e2e-mal-b`,
+      `${demoUrl}/?model=mobilenet-v3-small&minPeers=2&tracker=${encodeURIComponent(trackerUrl)}&room=${encodeURIComponent(room)}&ns=e2e-mal-b`,
     );
 
     await expect(maliciousPage.locator("#status-badge")).toHaveText("ready");

@@ -63,8 +63,13 @@ export async function ensureLiteRtInitialized(
   wasmPath = "/wasm/",
   options: { readonly jspi?: boolean } = {},
 ): Promise<void> {
-  if (liteRtInitPromise && liteRtInitPath === wasmPath) {
-    return liteRtInitPromise;
+  if (liteRtInitPromise) {
+    if (liteRtInitPath === wasmPath) {
+      return liteRtInitPromise;
+    }
+    throw new Error(
+      `LiteRT runtime is already initialized with wasmPath "${liteRtInitPath ?? ""}" (cannot reinitialize with "${wasmPath}")`,
+    );
   }
   liteRtInitPath = wasmPath;
   // Route LiteRT Emscripten C++ stderr INFO/WARNING lines to console.info/warn
